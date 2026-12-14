@@ -10,6 +10,9 @@ import kotlinx.serialization.json.decodeFromStream
 import java.io.File
 import java.security.MessageDigest
 
+// Tweet 的字段都有默认值，能解析的非空数组也可能完全没有可识别的推文。
+internal fun List<Tweet>.hasValidIndexData(): Boolean = isEmpty() || any { it.tweetId.isNotBlank() }
+
 /**
  * 离线索引存储：把每个账号的 index.json 按月切成本地小文件，
  * 依据 home/manifest/{repo}.json（月度哈希 + 字节区间）做增量更新——
@@ -90,10 +93,11 @@ class OfflineIndexStore(
         if (manifest.months.keys.any { !MONTH_NAME.matches(it) }) return null
 
         val state = readState(dir)
+        val matchesManifest = state.months.keys == manifest.months.keys && state.total == manifest.total
+        readMatchingLocal(dir, state, manifest)?.let { return it }
         val changed = manifest.months.filter { (month, span) ->
             needsUpdate(dir, state, month, span)
         }
-        val matchesManifest = state.months.keys == manifest.months.keys && state.total == manifest.total
         if (changed.isEmpty() && matchesManifest) {
             return readLocal(dir)
         }
@@ -114,12 +118,18 @@ class OfflineIndexStore(
                 target.writeBytes(bytes)
             }
             writeState(staging, LocalIndexState(manifest.months.mapValues { it.value.hash }, manifest.total, version = 1))
-            val tweets = readLocal(staging) ?: return null
+            val tweets = readLocal(staging, changed.keys) ?: return null
             currentCoroutineContext().ensureActive()
             return if (commitStaging(dir, staging)) tweets else null
         } finally {
             staging.deleteRecursively()
         }
+    }
+
+    private fun readMatchingLocal(dir: File, state: LocalIndexState, manifest: IndexManifest): List<Tweet>? {
+        if (state.version != 1 || state.total != manifest.total ||
+            state.months != manifest.months.mapValues { it.value.hash }) return null
+        return readLocal(dir)
     }
 
     private fun needsUpdate(dir: File, state: LocalIndexState, month: String, span: MonthSpan): Boolean {
@@ -166,7 +176,7 @@ class OfflineIndexStore(
 
     /** 读出全部本地月份文件并合并（时间倒序）。缺失/损坏返回 null */
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
-    private fun readLocal(dir: File): List<Tweet>? {
+    private fun readLocal(dir: File, updatedMonths: Set<String> = emptySet()): List<Tweet>? {
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") && f.name != "_state.json" }
             ?: return null
         return try {
@@ -181,9 +191,13 @@ class OfflineIndexStore(
                 if (state.version == 1 && sha16(bytes) != state.months[file.nameWithoutExtension]) return null
                 val parts = listOf(BRACKET_OPEN.inputStream(), bytes.inputStream(), BRACKET_CLOSE.inputStream())
                 java.io.SequenceInputStream(java.util.Collections.enumeration(parts)).use { input ->
-                    tweets.addAll(json.decodeFromStream<List<Tweet>>(input))
+                    val month = json.decodeFromStream<List<Tweet>>(input)
+                    // 每次 Range 响应是独立的一批，不能靠其他月份的有效 ID 通过校验。
+                    if (file.nameWithoutExtension in updatedMonths && !month.hasValidIndexData()) return null
+                    tweets.addAll(month)
                 }
             }
+            if (!tweets.hasValidIndexData()) return null
             if (state.version == 0) tweets.takeIf { state.total == 0 || it.size == state.total }
             else tweets.takeIf { it.size == state.total }
         } catch (e: Exception) { null }
@@ -205,7 +219,7 @@ class OfflineIndexStore(
 
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     private fun parseWhole(bytes: ByteArray): List<Tweet>? = try {
-        bytes.inputStream().use { json.decodeFromStream<List<Tweet>>(it) }
+        bytes.inputStream().use { json.decodeFromStream<List<Tweet>>(it) }.takeIf { it.hasValidIndexData() }
     } catch (e: Exception) { null }
 
     /** 把完整 index.json 字节按月切分落盘并写状态；月份交错等异常返回 null */

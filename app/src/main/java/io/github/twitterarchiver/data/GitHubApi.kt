@@ -105,8 +105,28 @@ open class GitHubApi {
         }
 
     suspend fun fetchFreshTimelineAccounts(): List<IndexAccount> = withContext(Dispatchers.IO) {
-        getPages(Config.timelineRecentUrl()).body<ByteArray>().inputStream().let {
-            parseIndexStream(it).first
+        val input = getPages(Config.timelineRecentUrl()).bodyAsChannel().toInputStream()
+        android.util.JsonReader(input.reader(Charsets.UTF_8)).use { reader ->
+            var accounts: List<IndexAccount>? = null
+            var hasPosts = false
+            reader.beginObject()
+            while (reader.hasNext()) {
+                when (reader.nextName()) {
+                    "accts" -> {
+                        check(accounts == null) { "Duplicate account table" }
+                        accounts = readAccounts(reader)
+                    }
+                    "posts" -> {
+                        check(!hasPosts && reader.peek() == android.util.JsonToken.BEGIN_ARRAY)
+                        hasPosts = true
+                        reader.skipValue()
+                    }
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+            check(hasPosts && reader.peek() == android.util.JsonToken.END_DOCUMENT)
+            requireNotNull(accounts) { "Missing account table" }
         }
     }
 
@@ -130,17 +150,19 @@ open class GitHubApi {
     }
 
     /**
-     * 取一个月度分片。本地副本哈希对得上就直接读盘，不发请求。
+     * 取一个月度分片。onlyLocal 时没有匹配的副本就返回 null，由调用方尝试旧快照。
      */
     open suspend fun fetchGlobalShard(
         shard: GlobalShard,
         accounts: List<IndexAccount>,
         expectedGeneration: Long = GlobalIndexStore.generation(shard.month),
+        onlyLocal: Boolean = false,
         onProgress: ((Long) -> Unit)? = null
-    ): List<GlobalPost> = withContext(Dispatchers.IO) {
+    ): List<GlobalPost>? = withContext(Dispatchers.IO) {
         val snapshot = GlobalIndexStore.readSnapshot(shard.month)
         val cached = snapshot?.takeIf { it.first.shard.hash == shard.hash && it.second.size.toLong() == shard.bytes }?.second
             ?: GlobalIndexStore.legacyFreshBytes(shard)
+        if (onlyLocal && cached == null) return@withContext null
         val bytes = cached ?: run {
             val out = java.io.ByteArrayOutputStream(shard.bytes.coerceIn(8192L, 1048576L).toInt())
             getPages(Config.globalIndexShardUrl(shard.month)).bodyAsChannel().toInputStream().use { stream ->
@@ -295,7 +317,9 @@ open class GitHubApi {
 
     /** 拉取某账号的推文索引 */
     suspend fun fetchTweets(repo: String, account: String): List<Tweet> =
-        getPages(Config.indexJsonUrl(repo, account)).body()
+        getPages(Config.indexJsonUrl(repo, account)).body<List<Tweet>>().also {
+            if (!it.hasValidIndexData()) throw java.io.IOException("Invalid tweet index")
+        }
 
     /** 离线增量：拉取月度清单（不存在/失败返回 null，调用方退全量） */
     open suspend fun fetchIndexManifest(repo: String): IndexManifest? = try {
@@ -447,8 +471,24 @@ open class GitHubApi {
         else -> throw java.io.IOException("HTTP ${status.value}")
     }
 
-    private suspend fun operationFailure(resp: io.ktor.client.statement.HttpResponse): GitHubOperationException =
-        GitHubOperationException(resp.status.value, describeError(resp), resp.headers["X-RateLimit-Remaining"], resp.headers["Retry-After"])
+    private suspend fun operationFailure(
+        resp: io.ktor.client.statement.HttpResponse,
+        workflow: String? = null,
+        inputs: Map<String, String> = emptyMap()
+    ): GitHubOperationException {
+        val body = runCatching { resp.bodyAsText() }.getOrDefault("")
+        currentCoroutineContext().ensureActive()
+        return GitHubOperationException(
+            status = resp.status.value,
+            body = body,
+            remaining = resp.headers["X-RateLimit-Remaining"],
+            retryAfter = resp.headers["Retry-After"],
+            resetEpoch = resp.headers["X-RateLimit-Reset"]
+        ) { kind ->
+            if (workflow == null) GitHubError.describe(kind)
+            else explainDispatchError(kind, body, workflow, inputs)
+        }
+    }
 
     /** 组织下是否已有该仓库。true=已存在，false=可用，null=查不到（网络/权限问题） */
     suspend fun repoExists(pat: String, name: String): Boolean? = try {
@@ -738,9 +778,7 @@ open class GitHubApi {
             if (resp.status == HttpStatusCode.NoContent || resp.status.isSuccess()) {
                 Result.success(Unit)
             } else {
-                Result.failure(GitHubOperationException(resp.status.value,
-                    explainDispatchError(resp.status, resp.bodyAsText(), workflow, inputs),
-                    resp.headers["X-RateLimit-Remaining"], resp.headers["Retry-After"]))
+                Result.failure(operationFailure(resp, workflow, inputs))
             }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
@@ -753,28 +791,28 @@ open class GitHubApi {
      * 这里把实际遇到过的几种翻译成能直接照做的说明。
      */
     private fun explainDispatchError(
-        status: HttpStatusCode,
+        kind: GitHubError.Kind,
         body: String,
         workflow: String,
         inputs: Map<String, String>
-    ): String = when (status.value) {
-        422 if body.contains("Unexpected inputs", ignoreCase = true) -> {
+    ): String = when (kind) {
+        is GitHubError.Kind.Rejected if body.contains("Unexpected inputs", ignoreCase = true) -> {
             val names = inputs.keys.joinToString("、")
             AppStrings.get(R.string.wf_err_outdated, workflow, names)
         }
-        422 if body.contains("Required input", ignoreCase = true) ->
+        is GitHubError.Kind.Rejected if body.contains("Required input", ignoreCase = true) ->
             AppStrings.get(R.string.wf_err_missing_input, workflow)
-        422 ->
+        is GitHubError.Kind.Rejected ->
             AppStrings.get(R.string.wf_err_rejected, workflow) +
-                GitHubError.reasonOf(body)
+                kind.reason
                     .let { if (it.isBlank()) "" else AppStrings.get(R.string.err_reason_suffix, it) }
-        404 ->
+        GitHubError.Kind.NotFound ->
             AppStrings.get(R.string.wf_err_not_found, workflow)
-        403 ->
+        GitHubError.Kind.Forbidden ->
             AppStrings.get(R.string.wf_err_forbidden, workflow)
-        401 ->
+        GitHubError.Kind.TokenInvalid ->
             AppStrings[R.string.wf_err_unauthorized]
-        else -> GitHubError.describe(status.value, body, null, null)
+        else -> GitHubError.describe(kind)
     }
 
     /**

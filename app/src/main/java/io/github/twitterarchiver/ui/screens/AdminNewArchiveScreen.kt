@@ -59,7 +59,7 @@ fun AdminNewArchiveScreen(
     listState: androidx.compose.foundation.lazy.LazyListState =
         androidx.compose.foundation.lazy.rememberLazyListState(),
     onBack: () -> Unit,
-    onOpenArchive: (String) -> Unit
+    onOpenArchive: (String, String?) -> Unit
 ) {
     var repoName by remember { mutableStateOf("") }
     var since by remember { mutableStateOf("") }
@@ -185,7 +185,7 @@ fun AdminNewArchiveScreen(
                 Spacer(Modifier.height(20.dp))
                 Button(
                     onClick = { if (typed.isNotBlank() && !taken) showConfirm = true },
-                    enabled = typed.isNotBlank() && !taken,
+                    enabled = typed.isNotBlank() && !taken && !state.busy,
                     modifier = Modifier.fillMaxWidth()
                 ) { Text(stringResource(R.string.admin_new_08)) }
                 Spacer(Modifier.height(28.dp))
@@ -218,7 +218,7 @@ fun AdminNewArchiveScreen(
                     NewlyCreatedRow(
                         repoName = repoName,
                         status = status,
-                        onOpen = { onOpenArchive(repoName) },
+                        onOpen = { onOpenArchive(repoName, null) },
                         onRemove = {
                             if (System.currentTimeMillis() - lastRemoveAt < 3_000L) doRemove(repoName)
                             else pendingRemove = repoName
@@ -264,7 +264,7 @@ fun AdminNewArchiveScreen(
                     fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             items(state.missingBanner, key = { "banner:" + it.repo + "/" + it.account }) { m ->
-                MissingRow(m.displayName, stringResource(R.string.admin_new_01)) { onOpenArchive(m.repo) }
+                MissingRow(m.displayName, stringResource(R.string.admin_new_01)) { onOpenArchive(m.repo, m.account) }
             }
 
             item {
@@ -277,7 +277,7 @@ fun AdminNewArchiveScreen(
                     fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             items(state.missingPinned, key = { "pinned:" + it.repo + "/" + it.account }) { m ->
-                MissingRow(m.displayName, stringResource(R.string.admin_new_16)) { onOpenArchive(m.repo) }
+                MissingRow(m.displayName, stringResource(R.string.admin_new_16)) { onOpenArchive(m.repo, m.account) }
             }
             item { Spacer(Modifier.height(30.dp)) }
         }

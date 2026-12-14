@@ -5,6 +5,7 @@ import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.twitterarchiver.R
+import io.github.twitterarchiver.data.AppStrings
 import io.github.twitterarchiver.data.ArchiveRepo
 import io.github.twitterarchiver.data.GitHubIssue
 import io.github.twitterarchiver.data.HealthSort
@@ -72,6 +73,22 @@ data class MissingItem(
     val displayName: String,
     val avatarName: String = ""
 )
+
+/** 手动操作和后台恢复共用 busy。在主线程启动任务前先占用，拒绝时保留当前任务。 */
+@androidx.annotation.MainThread
+internal fun MutableStateFlow<AdminState>.beginAdminAction(pat: String?): String? {
+    val error = when {
+        pat.isNullOrBlank() -> R.string.admin_no_token
+        value.busy -> R.string.admin_action_busy
+        else -> null
+    }
+    if (error != null) {
+        update { it.copy(message = AppStrings[error]) }
+        return null
+    }
+    update { it.copy(busy = true) }
+    return pat
+}
 
 class AdminViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -287,6 +304,8 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private var integrityJob: Job? = null
+    // 检测期间完成的修复不能被随后到达的旧检测结果覆盖。
+    private val repairsDuringCheck = mutableListOf<(AdminState) -> AdminState>()
 
     fun runIntegrityCheck(failedOnly: Boolean = false) {
         if (integrityJob?.isActive == true) return
@@ -325,21 +344,25 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
                     null
                 }
 
-                val result = scanArchiveIntegrity(repo, archives, latestAvatar) { report ->
-                    _state.update { it.copy(
-                        checkProgress = report.checked,
-                        missingBanner = banner + report.missingBanner,
-                        missingPinned = pinned + report.missingPinned,
-                        missingAvatar = avatar + report.missingAvatar,
-                        integrityFailures = failures + report.failures
-                    ) }
+                scanArchiveIntegrity(repo, archives, latestAvatar) { report ->
+                    _state.update {
+                        val progress = it.copy(
+                            checkProgress = report.checked,
+                            missingBanner = banner + report.missingBanner,
+                            missingPinned = pinned + report.missingPinned,
+                            missingAvatar = avatar + report.missingAvatar,
+                            integrityFailures = failures + report.failures
+                        )
+                        repairsDuringCheck.fold(progress) { state, repair -> repair(state) }
+                    }
                 }
                 _state.update { it.copy(checkDone = true, hasCheckedOnce = true) }
-                saveMissingCache(banner + result.missingBanner, pinned + result.missingPinned, avatar + result.missingAvatar)
+                saveMissingCache()
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 _state.update { it.copy(message = str(R.string.admin_action_failed, e.message.orEmpty())) }
             } finally {
+                repairsDuringCheck.clear()
                 _state.update { it.copy(checking = false) }
             }
         }
@@ -372,6 +395,7 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadMissingCache() {
+        if (_state.value.checking || _state.value.hasCheckedOnce) return
         val prefs = getApplication<Application>()
             .getSharedPreferences("integrity_check", android.content.Context.MODE_PRIVATE)
         val checked = prefs.getBoolean("checked_once", false)
@@ -392,43 +416,56 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
             hasCheckedOnce = true) }
     }
 
-    private fun saveMissingCache(
-        banner: List<MissingItem>, pinned: List<MissingItem>, avatar: List<MissingItem>
-    ) {
+    private fun saveMissingCache() {
+        val state = _state.value
         val prefs = getApplication<Application>()
             .getSharedPreferences("integrity_check", android.content.Context.MODE_PRIVATE)
         fun ser(list: List<MissingItem>) =
             list.joinToString("\n") { "${it.repo}\t${it.account}\t${it.displayName}\t${it.avatarName}" }
         prefs.edit {
             putBoolean("checked_once", true)
-                .putString("missing_banner", ser(banner))
-                .putString("missing_pinned", ser(pinned))
-                .putString("missing_avatar", ser(avatar))
-                .putString("integrity_failures", ser(_state.value.integrityFailures))
+                .putString("missing_banner", ser(state.missingBanner))
+                .putString("missing_pinned", ser(state.missingPinned))
+                .putString("missing_avatar", ser(state.missingAvatar))
+                .putString("integrity_failures", ser(state.integrityFailures))
         }
     }
 
-    fun markBannerDone(repoName: String) {
-        val mb = _state.value.missingBanner.filterNot { it.repo == repoName }
-        _state.update { it.copy(missingBanner = mb) }
-        saveMissingCache(mb, _state.value.missingPinned, _state.value.missingAvatar)
+    private fun List<MissingItem>.without(repoName: String, account: String) =
+        filterNot { it.repo == repoName && it.account == account }
+
+    private fun updateMissing(change: (AdminState) -> AdminState) {
+        loadMissingCache()
+        _state.update(change)
+        if (_state.value.checking) repairsDuringCheck.add(change)
+        else if (_state.value.hasCheckedOnce) saveMissingCache()
     }
 
     fun clearCheck() {
         _state.update { it.copy(checkDone = false) }
     }
 
-    fun cancelRun(repoName: String, runId: Long) = op(str(R.string.admin_pause_requested)) {
-        repo.cancelRun(it, repoName, runId)
+    fun cancelRun(repoName: String, runId: Long) = op {
+        repo.cancelRun(it, repoName, runId).getOrThrow()
+        str(R.string.admin_pause_requested)
     }
-    fun rerunRun(repoName: String, runId: Long) = op(str(R.string.admin_retry_requested)) {
-        repo.rerunRun(it, repoName, runId)
+
+    fun rerunRun(repoName: String, runId: Long) = op {
+        repo.rerunRun(it, repoName, runId).getOrThrow()
+        str(R.string.admin_retry_requested)
     }
-    fun triggerWorkflow(repoName: String, workflow: String, inputs: Map<String, String> = emptyMap()) {
+
+    fun triggerWorkflow(
+        repoName: String, workflow: String, inputs: Map<String, String> = emptyMap(),
+        onDispatched: () -> Unit = {}
+    ) = op {
+        repo.dispatchWorkflow(it, repoName, workflow, inputs).getOrThrow()
         pinRepo(repoName)
-        op(str(R.string.admin_workflow_triggered, workflow)) { repo.dispatchWorkflow(it, repoName, workflow, inputs) }
+        onDispatched()
+        str(R.string.admin_workflow_triggered, workflow)
     }
-    fun pinRepo(repoName: String) {
+
+    private fun pinRepo(repoName: String) {
         val newPinned = listOf(repoName) + _state.value.pinnedRepos.filter { it != repoName }
         _state.update { it.copy(
             pinnedRepos = newPinned.take(20),
@@ -438,17 +475,18 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
 
     private var opJob: Job? = null
 
-    private fun op(successMsg: String, action: suspend (String) -> Result<Unit>) {
-        val pat = patValue ?: return
-        if (_state.value.busy) return
+    private fun op(
+        @androidx.annotation.StringRes failure: Int = R.string.admin_action_failed,
+        action: suspend (String) -> String
+    ) {
+        val pat = _state.beginAdminAction(patValue) ?: return
         opJob = viewModelScope.launch {
-            _state.update { it.copy(busy = true) }
             try {
-                action(pat)
-                    .onSuccess { _state.update { it.copy(message = successMsg) } }
-                    .onFailure { e ->
-                        _state.update { it.copy(message = str(R.string.admin_action_failed, e.message.orEmpty())) }
-                    }
+                val message = action(pat)
+                _state.update { it.copy(message = message) }
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                _state.update { it.copy(message = str(failure, e.message.orEmpty())) }
             } finally {
                 _state.update { it.copy(busy = false) }
             }
@@ -491,45 +529,31 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
         return repo.fetchFileContent(pat, repoName, "accounts/$account/wayback_snapshots/profile.json")
     }
     /** 写 profile.json */
-    suspend fun writeProfile(repoName: String, account: String, content: String, sha: String): Result<Unit> {
+    suspend fun writeProfile(
+        repoName: String, account: String, content: String, sha: String, hasPinned: Boolean
+    ): Result<Unit> {
         val pat = patValue ?: return Result.failure(Exception(str(R.string.admin_no_token)))
         return repo.putFileContent(pat, repoName, "accounts/$account/wayback_snapshots/profile.json",
-            content, sha, str(R.string.admin_profile_commit, account))
+            content, sha, str(R.string.admin_profile_commit, account)).onSuccess {
+            if (hasPinned) updateMissing { it.copy(missingPinned = it.missingPinned.without(repoName, account)) }
+        }
     }
     /** 上传 banner（图片 base64） */
     fun uploadBanner(repoName: String, account: String, base64NoWrap: String, sha: String) =
-        op(str(R.string.admin_banner_uploaded)) {
-            val r = repo.putFileContentRaw(it, repoName,
+        op {
+            repo.putFileContentRaw(it, repoName,
                 "accounts/$account/wayback_snapshots/avatar/1500x500.jpg",
-                base64NoWrap, sha, str(R.string.admin_banner_commit, account))
-            r.onSuccess { markBannerDone(repoName) }
-            r
+                base64NoWrap, sha, str(R.string.admin_banner_commit, account)).getOrThrow()
+            updateMissing { state -> state.copy(missingBanner = state.missingBanner.without(repoName, account)) }
+            str(R.string.admin_banner_uploaded)
         }
 
-    /**
-     * 修复最新推文头像：把 profile.json 指向的主头像复制成最新推文引用的文件名。
-     * 提示文案随结果变化，故不复用 op() 的固定文案。
-     */
-    fun fixLatestAvatar(repoName: String, account: String, knownTarget: String? = null) {
-        val pat = patValue ?: return
-        viewModelScope.launch {
-            _state.update { it.copy(busy = true) }
-            repo.fixLatestAvatar(pat, repoName, account, knownTarget)
-                .onSuccess { msg ->
-                    _state.update { st -> st.copy(
-                        busy = false, message = msg,
-                        missingAvatar = st.missingAvatar.filterNot { m -> m.repo == repoName }) }
-                }
-                .onFailure { e ->
-                    _state.update {
-                        it.copy(
-                            busy = false,
-                            message = str(R.string.admin_fix_failed, e.message.orEmpty())
-                        )
-                    }
-                }
+    fun fixLatestAvatar(repoName: String, account: String, knownTarget: String? = null) =
+        op(R.string.admin_fix_failed) {
+            val message = repo.fixLatestAvatar(it, repoName, account, knownTarget).getOrThrow()
+            updateMissing { state -> state.copy(missingAvatar = state.missingAvatar.without(repoName, account)) }
+            message
         }
-    }
 
     suspend fun writeFile(repoName: String, path: String, content: String, sha: String): Result<Unit> {
         val pat = patValue ?: return Result.failure(Exception(str(R.string.admin_no_token)))

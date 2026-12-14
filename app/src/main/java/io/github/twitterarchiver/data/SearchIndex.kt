@@ -55,7 +55,7 @@ data class GlobalPost(
 
     /** 本地时区时间（HH:mm:ss），搜索结果条用来定位 */
     val displayTime: String
-        get() = io.github.twitterarchiver.util.DateUtil.localTime(time)
+        get() = io.github.twitterarchiver.util.DateUtil.localTimeOf(epochMs, time)
 
     /** 是否转推（RT @xxx: ...）。RT 的引用原推在 html 里，需按需解析 */
     val isRetweet: Boolean get() = text.startsWith("RT @")

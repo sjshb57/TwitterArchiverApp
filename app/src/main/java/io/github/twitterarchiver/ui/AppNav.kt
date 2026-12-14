@@ -45,7 +45,7 @@ sealed class Screen {
     @kotlinx.serialization.Serializable data object AdminDeleteTweets : Screen()
     @kotlinx.serialization.Serializable data object AdminNewArchive : Screen()
     @kotlinx.serialization.Serializable data object PrivateRepos : Screen()
-    @kotlinx.serialization.Serializable data class AdminArchive(val repo: String) : Screen()
+    @kotlinx.serialization.Serializable data class AdminArchive(val repo: String, val account: String? = null) : Screen()
     @kotlinx.serialization.Serializable data class AdminEditProfile(val repo: String, val account: String) : Screen()
     @kotlinx.serialization.Serializable data object AdminRequests : Screen()
 }
@@ -247,8 +247,8 @@ fun AppNav(
                         username = t.handle, description = t.bio, avatar = t.avatar
                     ),
                     profile = null,
-                    tweetCount = stats.tweets,
-                    imageCount = stats.images,
+                    stats = stats,
+                    onRetryStats = { statsVm.load(t.repo, t.account) },
                     onDismiss = { dialogTarget = null },
                     onOpenReader = {
                         navTo(Screen.Reader(t.repo, t.account, t.name))
@@ -271,8 +271,7 @@ fun AppNav(
         )
         is Screen.Images -> {
             val imagesVm: ImagesViewModel = viewModel()
-            androidx.compose.runtime.LaunchedEffect(s.account) { imagesVm.load(s.repo, s.account) }
-            ImagesScreen(vm = imagesVm, title = s.name, onBack = { navBack() })
+            ImagesScreen(vm = imagesVm, repo = s.repo, account = s.account, title = s.name, onBack = { navBack() })
         }
         is Screen.Theme -> {
             val ctx = LocalContext.current
@@ -377,7 +376,7 @@ fun AppNav(
             onEditYml = { repo, path -> navTo(Screen.AdminEditYml(repo, path)) },
             onDeleteTweets = { navTo(Screen.AdminDeleteTweets) },
             onNewArchive = { navTo(Screen.AdminNewArchive) },
-            onOpenArchive = { navTo(Screen.AdminArchive(it)) }
+            onOpenArchive = { repo, account -> navTo(Screen.AdminArchive(repo, account)) }
         )
         is Screen.PrivateRepos -> RepoHealthScreen(
             vm = adminVm,
@@ -395,17 +394,18 @@ fun AppNav(
         )
         is Screen.AdminDeleteTweets -> AdminDeleteTweetsScreen(
             vm = adminVm,
-            onBack = { navBack() }
+            onBack = { if (screen == Screen.AdminDeleteTweets) navBack() }
         )
         is Screen.AdminNewArchive -> AdminNewArchiveScreen(
             vm = adminVm,
             listState = newArchiveListState,
             onBack = { navBack() },
-            onOpenArchive = { repoName -> navTo(Screen.AdminArchive(repoName)) }
+            onOpenArchive = { repo, account -> navTo(Screen.AdminArchive(repo, account)) }
         )
         is Screen.AdminArchive -> AdminArchiveScreen(
             vm = adminVm,
-            repo = (screen as Screen.AdminArchive).repo,
+            repo = s.repo,
+            requestedAccount = s.account,
             onBack = { navBack() },
             onEditProfile = { r, a -> navTo(Screen.AdminEditProfile(r, a)) },
             onOpenReader = { r, a -> navTo(Screen.Reader(r, a, r)) },

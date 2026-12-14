@@ -14,9 +14,9 @@ internal fun mergeTimelinePosts(
     fun add(posts: List<GlobalPost>) {
         for (post in posts) if (seen.add(post.tweetId)) out.add(post)
     }
-    ordered.filter { it in freshMonths }.forEach { add(months.getValue(it)) }
+    for (month in ordered) if (month in freshMonths) add(months.getValue(month))
     add(recent)
-    ordered.filterNot { it in freshMonths }.forEach { add(months.getValue(it)) }
+    for (month in ordered) if (month !in freshMonths) add(months.getValue(month))
     out.sortWith(DateUtil.timeComparator(ascending = false) { it.epochMs })
     return out
 }

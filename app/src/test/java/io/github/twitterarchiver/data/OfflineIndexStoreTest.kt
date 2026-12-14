@@ -61,6 +61,22 @@ class OfflineIndexStoreTest {
     }
 
     @Test
+    fun invalidRecordsCannotReplaceCacheButAnEmptyIndexCan() {
+        val api = FakeApi()
+        val store = OfflineIndexStore(api) { folder.root }
+        runBlocking { assertEquals(2, store.load("repo", "acct")?.size) }
+        api.body = "[{}]"
+        assertThrows(IOException::class.java) {
+            runBlocking { store.load("repo", "acct", force = true) }
+        }
+        api.offline = true
+        runBlocking { assertEquals(listOf("2", "1"), store.load("repo", "acct")?.map { it.tweetId }) }
+        api.offline = false
+        api.body = "[]"
+        runBlocking { assertEquals(emptyList<Tweet>(), store.load("repo", "acct", force = true)) }
+    }
+
+    @Test
     fun failedIncrementalUpdateDoesNotReplaceExistingMonths() = runBlocking {
         val api = FakeApi()
         val store = OfflineIndexStore(api) { folder.root }
@@ -74,6 +90,15 @@ class OfflineIndexStoreTest {
         api.ranges[1] = feb
         api.offline = true
         assertEquals(listOf("2", "1"), store.load("repo", "acct")?.map { it.tweetId })
+        // 哈希和总条数匹配，但一月份整批缺少 ID，二月份的有效记录不能掩盖它。
+        val goodManifest = requireNotNull(api.manifest)
+        val invalid = "{}".toByteArray()
+        api.manifest = goodManifest.copy(months = goodManifest.months +
+            ("2026-01" to MonthSpan(100, invalid.size.toLong(), 1, hash(invalid))))
+        api.ranges[100] = invalid
+        assertEquals(listOf("2", "1"), store.load("repo", "acct")?.map { it.tweetId })
+
+        api.manifest = goodManifest
         api.ranges[100] = jan
         assertEquals(listOf("4", "3"), store.load("repo", "acct")?.map { it.tweetId })
     }

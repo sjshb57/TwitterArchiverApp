@@ -51,6 +51,14 @@ object SearchUtil {
         if (queryHasAscii) text.lowercase(Locale.ROOT).contains(queryLower)
         else text.contains(query)
 
+    internal fun canNarrowQuery(previous: String, current: String): Boolean {
+        if (previous.isBlank() || !current.startsWith(previous)) return false
+        if (extractTCode(previous.trim()) != null || isFullTweetId(previous.trim())) return false
+        val ascii = hasAsciiLetter(current)
+        if (ascii != hasAsciiLetter(previous)) return false
+        return !ascii || current.lowercase(Locale.ROOT).startsWith(previous.lowercase(Locale.ROOT))
+    }
+
     /** 查询里是否含 ASCII 字母（决定要不要做大小写折叠） */
     fun hasAsciiLetter(q: String): Boolean = q.any { it in 'a'..'z' || it in 'A'..'Z' }
 }

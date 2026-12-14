@@ -107,7 +107,6 @@ fun AccountFeedScreen(
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     var showDateTree by remember { mutableStateOf(false) }
     var jumpTweetId by remember(repo, account) { mutableStateOf<String?>(null) }
-    var query by remember(repo, account) { mutableStateOf("") }
 
     LaunchedEffect(repo, account) { readerVm.load(repo, account) }
 
@@ -120,34 +119,9 @@ fun AccountFeedScreen(
         )
     }
 
-    val replyCountMap = remember(state.allTweets) {
-        val map = HashMap<String, Int>()
-        for (t in state.allTweets) {
-            if (!t.isVirtual && t.isReply && t.conversationId.isNotBlank()) {
-                map[t.conversationId] = (map[t.conversationId] ?: 0) + 1
-            }
-        }
-        map
-    }
-
     val pinnedId = state.profile.pinned
-    val feed = remember(state.allTweets, state.visibleTweets, tab, pinnedId,
-        state.searchQuery, state.activeDay, state.ascending) {
-        val base = if (state.searchQuery.isNotBlank() || state.activeDay != null)
-            state.visibleTweets else state.allTweets
-        val filtered = base.filter { t ->
-            t.hasFile && !t.isVirtual && if (tab == 0) !t.isReply else t.isReply
-        }.let { list ->
-            list.sortedWith(
-                DateUtil
-                .timeComparator(state.ascending) { it.epochMs })
-        }
-        if (tab == 0) {
-            val pin = filtered.filter { it.tweetId == pinnedId || it.isPinned }
-            val rest = filtered.filter { !(it.tweetId == pinnedId || it.isPinned) }
-            if (pin.isNotEmpty()) pin + rest else filtered
-        } else filtered
-    }
+    val feed = if (tab == 0) state.feed.posts else state.feed.replies
+    val bookmarkedIds = remember(bookmarks) { bookmarks.map { it.tweetId }.toHashSet() }
 
     val emptyTree = remember {
         sortedMapOf<String, java.util.TreeMap<String, java.util.TreeMap<String, Int>>>(
@@ -214,7 +188,8 @@ fun AccountFeedScreen(
     ) {
         val statusBarH = androidx.compose.foundation.layout.WindowInsets.statusBars
             .asPaddingValues().calculateTopPadding()
-    LaunchedEffect(jumpTweetId, feed) {
+    LaunchedEffect(jumpTweetId, feed, state.filtering) {
+        if (state.filtering) return@LaunchedEffect
         val id = jumpTweetId ?: return@LaunchedEffect
         val idx = feed.indexOfFirst { it.tweetId == id }
         if (idx >= 0) {
@@ -249,9 +224,9 @@ fun AccountFeedScreen(
                             Spacer(Modifier.width(10.dp))
                         }
                         SearchInner(
-                            value = query,
-                            onValueChange = { query = it; readerVm.search(it) },
-                            onClear = { query = ""; readerVm.search("") },
+                            value = state.searchQuery,
+                            onValueChange = readerVm::search,
+                            onClear = { readerVm.search("") },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -296,11 +271,19 @@ fun AccountFeedScreen(
                 }
             }
             when {
-                state.loading -> item {
+                state.loading || state.filtering -> item {
                     Box(Modifier
                         .fillMaxWidth()
                         .padding(40.dp), Alignment.Center) {
                         CircularProgressIndicator()
+                    }
+                }
+                state.error != null -> item {
+                    Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.error)
+                        androidx.compose.material3.TextButton(onClick = { readerVm.load(repo, account) }) {
+                            Text(stringResource(R.string.retry))
+                        }
                     }
                 }
                 feed.isEmpty() -> item {
@@ -329,8 +312,6 @@ fun AccountFeedScreen(
                             text = t.text.ifBlank { t.bodyText },
                             keyword = state.searchQuery.trim(),
                             onClick = {
-                                query = ""
-                                readerVm.search("")
                                 readerVm.selectDay(localDayOf(t))
                                 jumpTweetId = t.tweetId
                             }
@@ -344,16 +325,17 @@ fun AccountFeedScreen(
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(start = 14.dp, top = 8.dp))
                     }
-                    val gp = t.toGlobalPost(idxAccount, replyCountMap[t.tweetId] ?: 0)
+                    val count = state.replyCounts[t.tweetId] ?: 0
+                    val gp = remember(t, idxAccount, count) { t.toGlobalPost(idxAccount, count) }
                     GlobalPostCard(
                         post = gp,
                         onAvatarClick = { },
                         onImageClick = onImageClick,
                         threadRevision = threadRevision,
                         loadThread = { globalVm.loadThread(it) },
-                        isBookmarked = bookmarks.any { b -> b.tweetId == gp.tweetId },
+                        isBookmarked = gp.tweetId in bookmarkedIds,
                         onBookmark = {
-                            if (bookmarks.any { b -> b.tweetId == gp.tweetId }) {
+                            if (gp.tweetId in bookmarkedIds) {
                                 bookmarkVm.remove(gp.tweetId)
                             } else {
                                 bookmarkVm.add(io.github.twitterarchiver.data.Bookmark(
@@ -386,7 +368,12 @@ fun AccountFeedScreen(
             activeDay = state.activeDay,
             onPick = { day ->
                 showDateTree = false
-                dateToIndex[day]?.let { idx -> scope.launch { listState.scrollToItem(idx) } }
+                if (state.searchQuery.isNotBlank() || state.activeDay != null) {
+                    readerVm.selectDay(day)
+                    scope.launch { listState.scrollToItem(0) }
+                } else {
+                    dateToIndex[day]?.let { idx -> scope.launch { listState.scrollToItem(idx) } }
+                }
             },
             onClear = {
                 showDateTree = false

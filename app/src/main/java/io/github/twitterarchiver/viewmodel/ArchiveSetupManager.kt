@@ -88,7 +88,6 @@ internal class ArchiveSetupManager(
         }
         val errorId = if (issueNumber == null) R.string.admin_create_repo_failed else R.string.admin_create_failed
         runAction({ str(errorId, it.message.orEmpty()) }) { pat ->
-            pinRepo(name)
             if (issueNumber == null) state.update { it.copy(message = str(R.string.admin_creating_repo)) }
             if (readPendingSetup().containsKey(pendingSetupKey(name))) {
                 state.update { it.copy(message = str(R.string.admin_setup_waiting, name)) }
@@ -169,6 +168,7 @@ internal class ArchiveSetupManager(
         markDispatchAttempt(name)
         repo.dispatchWorkflow(pat, name, "setup.yml", mapOf("since" to since))
             .onSuccess {
+                pinRepo(name)
                 markSetupDispatched(name)
                 finishSetup(pat, name)
             }
@@ -267,10 +267,8 @@ internal class ArchiveSetupManager(
         }
 
     private fun runAction(errorMessage: (Exception) -> String, action: suspend (String) -> Unit) {
-        val pat = currentPat() ?: return
-        if (state.value.busy) return
+        val pat = state.beginAdminAction(currentPat()) ?: return
         actionJob = scope.launch {
-            state.update { it.copy(busy = true) }
             try {
                 action(pat)
             } catch (e: Exception) {

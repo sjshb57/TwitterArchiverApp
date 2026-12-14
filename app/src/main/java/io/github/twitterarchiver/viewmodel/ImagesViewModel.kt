@@ -6,12 +6,15 @@ import io.github.twitterarchiver.R
 import io.github.twitterarchiver.data.AppStrings
 import io.github.twitterarchiver.data.Repository
 import io.github.twitterarchiver.util.MediaUtil
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** 媒体类型 */
 enum class MediaType { IMAGE, VIDEO, OTHER }
@@ -23,6 +26,7 @@ data class MediaItem(
 )
 
 data class ImagesState(
+    val key: String = "",
     val loading: Boolean = true,
     val all: List<MediaItem> = emptyList(),
     val error: String? = null
@@ -34,30 +38,37 @@ class ImagesViewModel(private val repo: Repository = Repository.shared) : ViewMo
     private val _state = MutableStateFlow(ImagesState())
     val state: StateFlow<ImagesState> = _state.asStateFlow()
 
+    private var loadJob: Job? = null
+
     fun load(repoName: String, account: String) {
-        viewModelScope.launch {
-            _state.value = ImagesState(loading = true)
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
+            val key = "$repoName/$account"
+            _state.value = ImagesState(key = key)
             try {
                 val tweets = repo.getTweets(repoName, account)
-                    .filter { it.hasFile }
-                    .sortedWith(io.github.twitterarchiver.util.DateUtil
-                        .timeComparator(ascending = false) { it.epochMs })
-                val items = mutableListOf<MediaItem>()
-                for (t in tweets) {
-                    MediaUtil.resolveImages(repoName, account, t.images).forEach {
-                        items.add(MediaItem(it, classify(it), t.tweetId))
+                val items = withContext(Dispatchers.Default) {
+                    val ordered = tweets.filter { it.hasFile }
+                        .sortedWith(io.github.twitterarchiver.util.DateUtil
+                            .timeComparator(ascending = false) { it.epochMs })
+                    val result = mutableListOf<MediaItem>()
+                    val seen = HashSet<Pair<String, String>>()
+                    for (t in ordered) {
+                        currentCoroutineContext().ensureActive()
+                        for (url in MediaUtil.resolveImages(repoName, account, t.images)) {
+                            if (seen.add(t.tweetId to url)) result.add(MediaItem(url, classify(url), t.tweetId))
+                        }
+                        for (rel in t.wantedVideos + t.embeddedVideos) {
+                            val url = MediaUtil.resolveAsset(repoName, account, rel)
+                            if (seen.add(t.tweetId to url)) result.add(MediaItem(url, MediaType.VIDEO, t.tweetId))
+                        }
                     }
-                    (t.wantedVideos + t.embeddedVideos).forEach { rel ->
-                        val url = MediaUtil.resolveAsset(repoName, account, rel)
-                        items.add(MediaItem(url, MediaType.VIDEO, t.tweetId))
-                    }
+                    result
                 }
-                _state.value = ImagesState(
-                    loading = false,
-                    all = items.distinctBy { it.tweetId to it.url })
+                _state.value = ImagesState(key = key, loading = false, all = items)
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
-                _state.value = ImagesState(loading = false, error = AppStrings.get(R.string.load_failed, e.message.orEmpty()))
+                _state.value = ImagesState(key = key, loading = false, error = AppStrings.get(R.string.load_failed, e.message.orEmpty()))
             }
         }
     }
