@@ -2,6 +2,7 @@ package io.github.twitterarchiver.ui.components
 
 import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,6 +23,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import io.github.twitterarchiver.data.ArchiveRepo
 import io.github.twitterarchiver.data.Profile
+import io.github.twitterarchiver.viewmodel.ProfileStats
 import androidx.compose.ui.res.stringResource
 import io.github.twitterarchiver.R
 
@@ -33,8 +35,8 @@ import io.github.twitterarchiver.R
 fun ProfileDialog(
     repo: ArchiveRepo,
     profile: Profile?,
-    tweetCount: Int,
-    imageCount: Int,
+    stats: ProfileStats,
+    onRetryStats: () -> Unit,
     onDismiss: () -> Unit,
     onOpenReader: () -> Unit,
     onOpenImages: () -> Unit
@@ -67,20 +69,24 @@ fun ProfileDialog(
 
                 // 统计一行：数字从 0 快速跳动到最终值
                 val animTweets by animateIntAsState(
-                    targetValue = tweetCount,
+                    targetValue = stats.tweets,
                     animationSpec = tween(durationMillis = 650),
                     label = "tweets"
                 )
                 val animImages by animateIntAsState(
-                    targetValue = imageCount,
+                    targetValue = stats.images,
                     animationSpec = tween(durationMillis = 650),
                     label = "images"
                 )
                 Text(
-                    stringResource(R.string.profile_stat, animTweets, animImages),
+                    when {
+                        stats.loading -> stringResource(R.string.loading)
+                        stats.failed -> stringResource(R.string.thread_load_failed)
+                        else -> stringResource(R.string.profile_stat, animTweets, animImages)
+                    },
                     fontSize = 12.sp, fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(top = 12.dp)
+                    modifier = Modifier.padding(top = 12.dp).clickable(enabled = stats.failed, onClick = onRetryStats)
                 )
 
                 Spacer(Modifier.height(16.dp))

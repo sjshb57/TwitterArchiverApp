@@ -247,8 +247,8 @@ fun AppNav(
                         username = t.handle, description = t.bio, avatar = t.avatar
                     ),
                     profile = null,
-                    tweetCount = stats.tweets,
-                    imageCount = stats.images,
+                    stats = stats,
+                    onRetryStats = { statsVm.load(t.repo, t.account) },
                     onDismiss = { dialogTarget = null },
                     onOpenReader = {
                         navTo(Screen.Reader(t.repo, t.account, t.name))
@@ -271,8 +271,7 @@ fun AppNav(
         )
         is Screen.Images -> {
             val imagesVm: ImagesViewModel = viewModel()
-            androidx.compose.runtime.LaunchedEffect(s.repo, s.account) { imagesVm.load(s.repo, s.account) }
-            ImagesScreen(vm = imagesVm, title = s.name, onBack = { navBack() })
+            ImagesScreen(vm = imagesVm, repo = s.repo, account = s.account, title = s.name, onBack = { navBack() })
         }
         is Screen.Theme -> {
             val ctx = LocalContext.current

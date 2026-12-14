@@ -1,6 +1,7 @@
 package io.github.twitterarchiver.viewmodel
 
 import androidx.lifecycle.viewModelScope
+import io.github.twitterarchiver.data.CrossReply
 import io.github.twitterarchiver.data.GitHubApi
 import io.github.twitterarchiver.data.GlobalIndexMeta
 import io.github.twitterarchiver.data.GlobalPost
@@ -22,6 +23,9 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -58,7 +62,7 @@ class TimelineLoadTest {
         override suspend fun fetchGlobalMeta(forceNetwork: Boolean) =
             GlobalIndexMeta(posts.size, "", listOf(author), emptyList())
 
-        override suspend fun fetchCrossReplies() = emptyMap<String, List<io.github.twitterarchiver.data.CrossReply>>()
+        override suspend fun fetchCrossReplies() = emptyMap<String, List<CrossReply>>()
     }
 
     @Test
@@ -78,12 +82,12 @@ class TimelineLoadTest {
         val api = TimelineApi(offline = true)
         val vm = GlobalTimelineViewModel(api)
         val failed = vm.state.first { it.globalTotal == 80 && !it.loadingFull }
-        org.junit.Assert.assertNotNull(failed.error)
+        assertNotNull(failed.error)
         api.offline = false
         vm.load(force = true)
         val recovered = vm.state.dropWhile { !it.loadingFull }.first { !it.loadingFull }
         assertEquals(30, recovered.visible.size)
-        org.junit.Assert.assertNull(recovered.error)
+        assertNull(recovered.error)
     }
 
     @Test
@@ -115,7 +119,7 @@ class TimelineLoadTest {
     fun failedStatsCanBeRetried() = runTest {
         val vm = ProfileStatsViewModel(repository)
         vm.load("repo", "C")
-        vm.stats.first { !it.loading }
+        assertTrue(vm.stats.first { !it.loading }.failed)
         vm.load("repo", "C")
         assertEquals(1, vm.stats.first { !it.loading }.tweets)
     }

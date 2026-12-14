@@ -15,6 +15,7 @@ import kotlinx.coroutines.withContext
 
 data class ProfileStats(
     val loading: Boolean = true,
+    val failed: Boolean = false,
     val tweets: Int = 0,
     val images: Int = 0,
     /** 这份数字属于哪个账号，用于避免显示上一个账号的结果 */
@@ -51,7 +52,7 @@ class ProfileStatsViewModel(private val repo: Repository = Repository.shared) : 
                 }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
-                _stats.value = ProfileStats(loading = false, key = key)
+                _stats.value = ProfileStats(loading = false, failed = true, key = key)
                 return@launch
             }
             cache[key] = result

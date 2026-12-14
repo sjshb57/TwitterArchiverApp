@@ -26,6 +26,7 @@ data class MediaItem(
 )
 
 data class ImagesState(
+    val key: String = "",
     val loading: Boolean = true,
     val all: List<MediaItem> = emptyList(),
     val error: String? = null
@@ -42,7 +43,8 @@ class ImagesViewModel(private val repo: Repository = Repository.shared) : ViewMo
     fun load(repoName: String, account: String) {
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
-            _state.value = ImagesState(loading = true)
+            val key = "$repoName/$account"
+            _state.value = ImagesState(key = key)
             try {
                 val tweets = repo.getTweets(repoName, account)
                 val items = withContext(Dispatchers.Default) {
@@ -63,10 +65,10 @@ class ImagesViewModel(private val repo: Repository = Repository.shared) : ViewMo
                     }
                     result
                 }
-                _state.value = ImagesState(loading = false, all = items)
+                _state.value = ImagesState(key = key, loading = false, all = items)
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
-                _state.value = ImagesState(loading = false, error = AppStrings.get(R.string.load_failed, e.message.orEmpty()))
+                _state.value = ImagesState(key = key, loading = false, error = AppStrings.get(R.string.load_failed, e.message.orEmpty()))
             }
         }
     }

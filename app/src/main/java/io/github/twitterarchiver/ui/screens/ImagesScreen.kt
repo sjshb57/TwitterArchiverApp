@@ -23,6 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,10 +53,13 @@ import io.github.twitterarchiver.R
 @Composable
 fun ImagesScreen(
     vm: ImagesViewModel,
+    repo: String,
+    account: String,
     title: String,
     onBack: () -> Unit
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
+    LaunchedEffect(repo, account) { vm.load(repo, account) }
     var filter by remember { mutableStateOf<MediaType?>(null) }  // null=全部
     var previewImages by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
     var playVideo by remember { mutableStateOf<String?>(null) }
@@ -108,7 +112,12 @@ fun ImagesScreen(
         )
 
         when {
-            state.loading -> Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
+            state.loading || state.key != "$repo/$account" ->
+                Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
+            state.error != null -> Box(Modifier.fillMaxSize(), Alignment.Center) {
+                Text(stringResource(R.string.thread_load_failed), color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.clickable { vm.load(repo, account) })
+            }
             shown.isEmpty() -> Box(Modifier.fillMaxSize(), Alignment.Center) {
                 Text(stringResource(R.string.images_screen_03), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

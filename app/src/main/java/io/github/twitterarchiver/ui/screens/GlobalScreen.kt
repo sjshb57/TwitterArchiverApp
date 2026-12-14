@@ -57,6 +57,7 @@ fun GlobalScreen(
     val bookmarks by bookmarkVm.bookmarks.collectAsStateWithLifecycle()
     val bookmarkedIds = remember(bookmarks) { bookmarks.map { it.tweetId }.toHashSet() }
     val queryInput = state.query
+    val emptyTimeline = state.visible.isEmpty() && queryInput.isBlank()
 
     LaunchedEffect(state.jumpTarget, state.visible) {
         val id = state.jumpTarget ?: return@LaunchedEffect
@@ -112,7 +113,7 @@ fun GlobalScreen(
                     onClick = { },
                     onDoubleClick = { refreshScope.launch { listState.animateScrollToItem(0) } }
                 ))
-            state.error?.takeIf { state.visible.isNotEmpty() }?.let { err ->
+            state.error?.takeUnless { emptyTimeline }?.let { err ->
                 Text("$err · " + stringResource(R.string.retry), color = MaterialTheme.colorScheme.error,
                     fontSize = 12.sp, modifier = Modifier.clickable { vm.load(force = true) })
             }
@@ -176,7 +177,7 @@ fun GlobalScreen(
                 }
             }
             state.filtering -> Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
-            state.error != null && state.visible.isEmpty() -> Box(Modifier.fillMaxSize(), Alignment.Center) {
+            state.error != null && emptyTimeline -> Box(Modifier.fillMaxSize(), Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     androidx.compose.material3.TextButton(onClick = { vm.load(force = true) }) {
