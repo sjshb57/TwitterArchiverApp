@@ -1,5 +1,6 @@
 package io.github.twitterarchiver.viewmodel
 
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.twitterarchiver.data.CrossReply
 import io.github.twitterarchiver.data.GitHubApi
@@ -12,7 +13,6 @@ import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
@@ -47,6 +47,16 @@ class TimelineLoadTest {
     @After
     fun tearDown() = Dispatchers.resetMain()
 
+    // 近期列表加载还会启动清单任务，不能依赖 StateFlow 一定发出短暂的 loadingFull。
+    private suspend fun ViewModel.awaitLoads() {
+        val parent = viewModelScope.coroutineContext.job
+        while (true) {
+            val children = parent.children.toList()
+            if (children.isEmpty()) return
+            children.joinAll()
+        }
+    }
+
     private class TimelineApi(var offline: Boolean = false) : GitHubApi() {
         private val author = IndexAccount("repo", "account")
         private val posts = (1..80).map {
@@ -68,7 +78,7 @@ class TimelineLoadTest {
     @Test
     fun jumpPublishesTargetOnlyWithThePageContainingIt() = runTest {
         val vm = GlobalTimelineViewModel(TimelineApi())
-        vm.state.first { it.globalTotal == 80 && !it.loadingFull }
+        vm.awaitLoads()
         vm.search("needle")
         val post = vm.state.first { it.searchTotal == 1 }.visible.single()
         vm.jumpToPost(post)
@@ -81,13 +91,14 @@ class TimelineLoadTest {
     fun successfulManifestCannotHideRecentTimelineFailure() = runTest {
         val api = TimelineApi(offline = true)
         val vm = GlobalTimelineViewModel(api)
-        val failed = vm.state.first { it.globalTotal == 80 && !it.loadingFull }
-        assertNotNull(failed.error)
+        vm.awaitLoads()
+        assertEquals(80, vm.state.value.globalTotal)
+        assertNotNull(vm.state.value.error)
         api.offline = false
         vm.load(force = true)
-        val recovered = vm.state.dropWhile { !it.loadingFull }.first { !it.loadingFull }
-        assertEquals(30, recovered.visible.size)
-        assertNull(recovered.error)
+        vm.awaitLoads()
+        assertEquals(30, vm.state.value.visible.size)
+        assertNull(vm.state.value.error)
     }
 
     @Test
@@ -98,7 +109,7 @@ class TimelineLoadTest {
         vm.load("repo", "B")
         vm.state.first { !it.loading }
         releaseA.complete(Unit)
-        vm.viewModelScope.coroutineContext.job.children.toList().joinAll()
+        vm.awaitLoads()
         assertEquals("B", vm.state.value.all.single().tweetId)
     }
 
@@ -111,7 +122,7 @@ class TimelineLoadTest {
         runCurrent()
         vm.load("repo", "B")
         releaseA.complete(Unit)
-        vm.viewModelScope.coroutineContext.job.children.toList().joinAll()
+        vm.awaitLoads()
         assertEquals("repo/B", vm.stats.value.key)
     }
 
