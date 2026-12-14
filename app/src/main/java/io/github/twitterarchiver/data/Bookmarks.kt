@@ -73,10 +73,11 @@ class Bookmarks(private val context: Context) {
                 BookmarkBackup(bookmarks = json.decodeFromString(content))
             }
             .getOrElse { throw IllegalArgumentException(AppStrings[R.string.backup_format_unknown], it) }
+        require(backup.version == 1) { AppStrings[R.string.backup_format_unknown] }
         var added = 0
         update { list ->
             val existing = list.map { it.tweetId }.toSet()
-            val fresh = backup.bookmarks.filter { it.tweetId !in existing }
+            val fresh = backup.bookmarks.distinctBy { it.tweetId }.filter { it.tweetId !in existing }
             added = fresh.size
             list + fresh
         }

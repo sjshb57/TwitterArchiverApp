@@ -10,8 +10,8 @@ import io.github.twitterarchiver.data.GlobalIndexStore
 import io.github.twitterarchiver.data.GlobalPost
 import io.github.twitterarchiver.data.GlobalShard
 import io.github.twitterarchiver.data.IndexAccount
-import io.github.twitterarchiver.data.Repository
-import io.github.twitterarchiver.util.MediaUtil
+import io.github.twitterarchiver.data.ThreadLoadResult
+import io.github.twitterarchiver.data.sameAccountOrder
 import io.github.twitterarchiver.util.SearchUtil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,6 +38,8 @@ data class GlobalState(
     val globalTotal: Int = 0,
     val shards: List<GlobalShard> = emptyList(),
     val downloadedMonths: Set<String> = emptySet(),
+    val staleMonths: Set<String> = emptySet(),
+    val orphanMonths: Set<String> = emptySet(),
     val monthProgress: Map<String, Float> = emptyMap(),
     val indexError: String? = null,
     val dayCounts: Map<String, Int> = emptyMap(),
@@ -55,6 +57,8 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
 
     private val _state = MutableStateFlow(GlobalState())
     val state: StateFlow<GlobalState> = _state.asStateFlow()
+    private val _threadRevision = MutableStateFlow(0L)
+    val threadRevision: StateFlow<Long> = _threadRevision.asStateFlow()
 
     private var allPosts: List<GlobalPost> = emptyList()
     private var filtered: List<GlobalPost> = emptyList()
@@ -67,16 +71,22 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
     private var fullLoaded = false
     private var meta: io.github.twitterarchiver.data.GlobalIndexMeta? = null
     private var recentPosts: List<GlobalPost> = emptyList()
+    private var recentAccounts: List<IndexAccount>? = null
     private val monthPosts = LinkedHashMap<String, List<GlobalPost>>()
     private var loadedMonths: Set<String> = emptySet()
-    private val shardMonths: Set<String> get() = _state.value.shards.map { it.month }.toSet()
+    private val shardMonths: Set<String> get() = meta?.shards.orEmpty().map { it.month }.toSet()
     private var activeDate: String? = null
     private val monthLock = kotlinx.coroutines.sync.Mutex()
-    private val deleteEpoch = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val shardLocks = HashMap<String, kotlinx.coroutines.sync.Mutex>()
+    private fun shardLock(month: String) = shardLocks.getOrPut(month) { kotlinx.coroutines.sync.Mutex() }
+    private var loadJob: Job? = null
+    private var fullJob: Job? = null
+    private var dateJob: Job? = null
+    private var crossRepliesJob: Job? = null
+    private var crossRepliesFailure: Exception? = null
+    private fun generation(month: String): Long = GlobalIndexStore.generation(month)
 
-    private fun bumpDeleteEpoch(month: String) {
-        deleteEpoch.merge(month, 1, Int::plus)
-    }
+    private fun bumpDeleteEpoch(month: String) = GlobalIndexStore.invalidate(month)
 
     private suspend fun downloadedMonths(): Set<String> =
         withContext(Dispatchers.IO) { GlobalIndexStore.downloadedMonths() }
@@ -84,53 +94,88 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
     init { load() }
 
     fun load(force: Boolean = false) {
-        if (recentLoaded && !force) return
-        viewModelScope.launch {
-            _state.update { it.copy(loading = true, error = null) }
+        if (!force && (recentLoaded || loadJob?.isActive == true)) return
+        loadJob?.cancel()
+        if (force) {
+            fullJob?.cancel()
+            crossRepliesJob?.cancel()
+            dateJob?.cancel()
+            fullJob = null
+        }
+        loadJob = viewModelScope.launch {
+            _state.update { it.copy(loading = true, error = null, indexError = null) }
             if (force) {
                 fullLoaded = false
                 lastNarrow = null
+                _state.update { it.copy(loadingFull = false) }
             }
             try {
-                val (accts, recent) = api.fetchRecentTimeline()
+                val (accts, recent) = api.fetchRecentTimeline(forceNetwork = force)
+                recentAccounts = accts
                 val recentUnique = recent.distinctBy { it.tweetId }
                 recentPosts = recentUnique
-                allAccounts = accts.distinctBy { it.r to it.a }
+                val accounts = meta?.accounts ?: accts
+                if (allAccounts != accounts) crossReplies = emptyMap()
+                allAccounts = accounts
                 recentLoaded = true
                 page = 0
                 monthLock.withLock { rebuildFromLoaded() }
-                loadFull()
-                loadCrossReplies()
+                loadFull(forceNetwork = force)
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
-                loadFullAsInitial()
+                if (force) _state.update { it.copy(indexError = AppStrings.get(R.string.load_failed, e.message.orEmpty())) }
+                loadFullAsInitial(forceNetwork = force)
             }
         }
     }
 
     /** 只取分片清单；历史内容一律按需下载，冷启动不主动拉取任何整年。 */
-    private fun loadFull() {
-        if (fullLoaded) return
-        viewModelScope.launch {
+    private fun loadFull(forceNetwork: Boolean = false) {
+        if (fullLoaded || fullJob?.isActive == true) return
+        fullJob = viewModelScope.launch {
             _state.update { it.copy(loadingFull = true) }
             try {
-                val m = api.fetchGlobalMeta()
-                meta = m
-                allAccounts = m.accounts.distinctBy { it.r to it.a }
+                val m = api.fetchGlobalMeta(forceNetwork)
+                monthLock.withLock {
+                    val previous = meta
+                    val oldShards = previous?.shards.orEmpty().associateBy { it.month }
+                    val newShards = m.shards.associateBy { it.month }
+                    val changed = oldShards.keys.filter {
+                        oldShards[it] != newShards[it] || previous?.accounts != m.accounts
+                    }
+                    changed.forEach { month ->
+                        bumpDeleteEpoch(month)
+                        if (month !in newShards) monthPosts.remove(month)
+                    }
+                    loadedMonths = loadedMonths - changed.toSet()
+                    meta = m
+                    if (allAccounts != m.accounts) {
+                        crossReplies = emptyMap()
+                        _threadRevision.update { it + 1 }
+                    }
+                    allAccounts = m.accounts
+                    rebuildFromLoaded()
+                }
                 fullLoaded = true
+                val epochs = m.shards.associate { it.month to generation(it.month) }
                 val local = downloadedMonths()
                 _state.update { it.copy(
-                    loadingFull = false,
                     globalTotal = m.total,
                     shards = m.shards,
-                    downloadedMonths = local,
-                    indexError = null
+                    indexError = if (forceNetwork) it.indexError else null
                 ) }
+                updateDownloaded(local)
+                loadCrossReplies()
                 m.shards.filter { it.month in local }
-                    .forEach { loadShard(it, silent = true, rebuild = false) }
+                    .forEach {
+                        loadShard(it, silent = true, rebuild = false,
+                            expectedEpoch = epochs.getValue(it.month), onlyLocal = true)
+                    }
                 monthLock.withLock { rebuildFromLoaded() }
+                _state.update { it.copy(loadingFull = false) }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
+                fullLoaded = false
                 _state.update { it.copy(
                     loadingFull = false,
                     indexError = AppStrings.get(
@@ -145,9 +190,11 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
     /** 下载并合入某一年的全部月份 */
     fun downloadYear(year: String) {
         val m = meta ?: return
+        val shards = m.shardsOf(year).sortedByDescending { it.month }
+        val epochs = shards.associate { it.month to generation(it.month) }
         viewModelScope.launch {
-            for (shard in m.shardsOf(year).sortedByDescending { it.month })
-                loadShard(shard, rebuild = false)
+            for (shard in shards)
+                loadShard(shard, rebuild = false, expectedEpoch = epochs.getValue(shard.month))
             monthLock.withLock { rebuildFromLoaded() }
         }
     }
@@ -155,33 +202,43 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
     /** 下载并合入单个月份 */
     fun downloadMonth(month: String) {
         val shard = meta?.shards?.find { it.month == month } ?: return
-        viewModelScope.launch { loadShard(shard) }
+        val epoch = generation(month)
+        viewModelScope.launch { loadShard(shard, expectedEpoch = epoch) }
     }
 
-    fun deleteMonth(month: String) {
-        viewModelScope.launch {
-            monthLock.withLock {
-                withContext(Dispatchers.IO) { GlobalIndexStore.deleteMonth(month) }
-                bumpDeleteEpoch(month)
-                loadedMonths = loadedMonths - month
-                monthPosts.remove(month)
-                rebuildFromLoaded()
-                val left = downloadedMonths()
-                _state.update { it.copy(downloadedMonths = left) }
-            }
-        }
-    }
+    fun deleteMonth(month: String) = deleteMonths(setOf(month))
 
     fun deleteYear(year: String) {
+        val months = (loadedMonths + meta?.shardsOf(year).orEmpty().map { it.month } +
+            _state.value.staleMonths + _state.value.orphanMonths).filter { it.startsWith(year) }.toSet()
+        deleteMonths(months, year)
+    }
+
+    private fun deleteMonths(months: Set<String>, year: String? = null) {
+        months.forEach(::bumpDeleteEpoch)
         viewModelScope.launch {
+            val targets = if (year == null) months else {
+                val extra = downloadedMonths().filter { it.startsWith(year) && it !in months }
+                extra.forEach(::bumpDeleteEpoch)
+                months + extra
+            }
+            for (month in targets) {
+                try {
+                    shardLock(month).withLock {
+                        withContext(Dispatchers.IO) { GlobalIndexStore.deleteMonth(month) }
+                        monthLock.withLock {
+                            loadedMonths = loadedMonths - month
+                            monthPosts.remove(month)
+                        }
+                    }
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    _state.update { it.copy(indexError = AppStrings.get(R.string.load_failed, e.message.orEmpty())) }
+                }
+            }
             monthLock.withLock {
-                withContext(Dispatchers.IO) { GlobalIndexStore.deleteYear(year) }
-                loadedMonths.filter { it.startsWith(year) }.forEach { bumpDeleteEpoch(it) }
-                loadedMonths = loadedMonths.filterNot { it.startsWith(year) }.toSet()
-                monthPosts.keys.filter { it.startsWith(year) }.forEach { monthPosts.remove(it) }
                 rebuildFromLoaded()
-                val left = downloadedMonths()
-                _state.update { it.copy(downloadedMonths = left) }
+                updateDownloaded(downloadedMonths())
             }
         }
     }
@@ -189,16 +246,35 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
     private suspend fun loadShard(
         shard: GlobalShard,
         silent: Boolean = false,
-        rebuild: Boolean = true
+        rebuild: Boolean = true,
+        expectedEpoch: Long = generation(shard.month),
+        onlyLocal: Boolean = false
+    ) = shardLock(shard.month).withLock {
+        if (generation(shard.month) != expectedEpoch) return@withLock
+        if (shard.month in loadedMonths) return@withLock
+        val m = meta ?: return@withLock
+        if (m.shards.none { it == shard }) return@withLock
+        if (onlyLocal && shard.month !in downloadedMonths()) return@withLock
+        try {
+            loadShardLocked(shard, m, expectedEpoch, silent, rebuild)
+        } finally {
+            _state.update { it.copy(monthProgress = it.monthProgress - shard.month) }
+        }
+    }
+
+    private suspend fun loadShardLocked(
+        shard: GlobalShard,
+        m: io.github.twitterarchiver.data.GlobalIndexMeta,
+        epochBefore: Long,
+        silent: Boolean,
+        rebuild: Boolean
     ) {
-        if (shard.month in loadedMonths) return
-        val m = meta ?: return
-        val epochBefore = deleteEpoch[shard.month] ?: 0
         if (!silent) _state.update { it.copy(
-            monthProgress = it.monthProgress + (shard.month to 0f)) }
+            indexError = null, monthProgress = it.monthProgress + (shard.month to 0f)) }
+        var fresh = true
         val posts = try {
             var lastPct = -1
-            api.fetchGlobalShard(shard, m.accounts) { done ->
+            api.fetchGlobalShard(shard, m.accounts, expectedGeneration = epochBefore) { done ->
                 if (!silent && shard.bytes > 0) {
                     val p = (done.toFloat() / shard.bytes).coerceIn(0f, 1f)
                     val pct = (p * 100).toInt()
@@ -213,47 +289,44 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
             currentCoroutineContext().ensureActive()
             _state.update {
                 it.copy(
-                    monthProgress = it.monthProgress - shard.month,
                     indexError = AppStrings.get(
                         R.string.shard_download_failed, shard.month,
                         "${e::class.java.simpleName} ${e.message.orEmpty()}".trim()
                     )
                 )
             }
-            return
+            fresh = false
+            try { api.fetchStaleGlobalShard(shard.month) } catch (fallbackError: Exception) {
+                currentCoroutineContext().ensureActive()
+                android.util.Log.w("GlobalTimeline", "Stale shard read failed", fallbackError)
+                null
+            } ?: return
         }
         monthLock.withLock {
             if (shard.month in loadedMonths) return@withLock
-            if ((deleteEpoch[shard.month] ?: 0) != epochBefore) {
-                withContext(Dispatchers.IO) { GlobalIndexStore.deleteMonth(shard.month) }
-                return@withLock
-            }
+            if (generation(shard.month) != epochBefore) return@withLock
             monthPosts[shard.month] = posts
-            loadedMonths = loadedMonths + shard.month
+            if (fresh) loadedMonths = loadedMonths + shard.month
             if (rebuild) rebuildFromLoaded()
+            updateDownloaded(downloadedMonths())
         }
-        val months = downloadedMonths()
-        _state.update {
-            it.copy(
-                monthProgress = it.monthProgress - shard.month,
-                downloadedMonths = months,
-                indexError = null
-            )
-        }
+    }
+
+    private fun updateDownloaded(months: Set<String>) {
+        val known = months.intersect(meta?.shards.orEmpty().map { it.month }.toSet())
+        _state.update { it.copy(
+            downloadedMonths = known.intersect(loadedMonths),
+            staleMonths = known - loadedMonths,
+            orphanMonths = months - known
+        ) }
     }
 
     /** 用「近期时间线 + 已加载的月份」重建总表 */
     private suspend fun rebuildFromLoaded() {
         val merged = withContext(Dispatchers.Default) {
-            val seen = HashSet<String>()
-            val out = ArrayList<GlobalPost>(recentPosts.size + monthPosts.values.sumOf { it.size })
-            for (p in recentPosts) if (seen.add(p.tweetId)) out.add(p)
-            for (month in monthPosts.keys.sortedDescending())
-                for (p in monthPosts[month].orEmpty()) if (seen.add(p.tweetId)) out.add(p)
-            out.sortWith(io.github.twitterarchiver.util.DateUtil
-                .timeComparator(ascending = false) { it.epochMs })
-            out
+            mergeTimelinePosts(recentPosts, monthPosts, loadedMonths)
         }
+        searchJob?.cancel()
         allPosts = merged
         lastNarrow = null
         val counts = withContext(Dispatchers.Default) {
@@ -272,146 +345,55 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
     }
 
     private fun loadCrossReplies() {
-        viewModelScope.launch {
+        crossRepliesJob?.cancel()
+        crossRepliesFailure = null
+        crossRepliesJob = viewModelScope.launch {
+            val accounts = meta?.accounts
             try {
-                crossReplies = api.fetchCrossReplies()
+                check(accounts != null && sameAccountOrder(recentAccounts, accounts)) {
+                    "Account index versions differ"
+                }
+                val replies = api.fetchCrossReplies()
+                currentCoroutineContext().ensureActive()
+                if (accounts == allAccounts) {
+                    crossReplies = replies
+                    _threadRevision.update { it + 1 }
+                }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
+                crossRepliesFailure = e
             }
         }
     }
 
-    /**
-     * 加载某主推文的完整对话：引用原推 + 回复链。
-     * 回复链 = 主人自己的回复链（reader 逻辑）+ 别人的跨账号回复（cross-replies）。
-     */
-    suspend fun loadThread(post: GlobalPost): Pair<io.github.twitterarchiver.data.QuotedTweet?, List<io.github.twitterarchiver.data.ThreadItem>> {
-        val repo = post.account.r
-        val account = post.account.a
-        val ownerUname = post.account.u.removePrefix("@").lowercase()
+    private suspend fun ensureCrossReplies(): Boolean {
+        if (meta == null) return false
+        if (crossRepliesFailure != null || crossRepliesJob == null || crossRepliesJob?.isCancelled == true) loadCrossReplies()
+        val job = crossRepliesJob ?: return false
+        job.join()
+        return job === crossRepliesJob && !job.isCancelled && crossRepliesFailure == null
+    }
 
-        val tweets = try {
-            Repository.shared.getTweets(repo, account)
-        } catch (e: Exception) {
-            currentCoroutineContext().ensureActive()
-            emptyList()
-        }
+    private val threadLoader = ThreadLoader(api)
 
-        val idIndex = tweets.associateBy { it.tweetId }
-        fun avatarUrl(av: String) = if (av.isBlank()) "" else
-            "${io.github.twitterarchiver.data.Config.snapshotsBase(repo, account)}/${MediaUtil.sanitizeRelPath(av)}"
-        fun imgUrls(t: io.github.twitterarchiver.data.Tweet): List<String> {
-            if (t.images.isEmpty()) return emptyList()
-            val base = io.github.twitterarchiver.data.Config.snapshotsBase(repo, account)
-            return t.images.map { rel ->
-                val name = rel.substringAfterLast('/')
-                "$base/image/$name"
-            }
-        }
-        fun toItem(t: io.github.twitterarchiver.data.Tweet, forceQuoted: Boolean = false): io.github.twitterarchiver.data.ThreadItem {
-            val uname = t.authorUsername.removePrefix("@").lowercase()
-            val isOwner = ownerUname.isNotBlank() && uname == ownerUname
-            return io.github.twitterarchiver.data.ThreadItem(
-                tweetId = t.tweetId,
-                authorName = t.authorName,
-                authorUsername = t.authorUsername,
-                authorAvatarUrl = avatarUrl(t.authorAvatar),
-                text = t.bodyText.ifBlank { t.text },
-                images = imgUrls(t),
-                time = t.timestamp,
-                isOwner = isOwner,
-                isQuoted = forceQuoted || (!isOwner && t.isVirtual)
-            )
-        }
-
-        val mainTweet = idIndex[post.tweetId]
-        var quoted: io.github.twitterarchiver.data.QuotedTweet? = null
-        if (mainTweet != null) {
-            if (mainTweet.hasQuoted && mainTweet.quotedId.isNotBlank()) {
-                idIndex[mainTweet.quotedId]?.let { q ->
-                    quoted = io.github.twitterarchiver.data.QuotedTweet(
-                        authorName = q.authorName,
-                        authorUsername = q.authorUsername,
-                        authorAvatarUrl = avatarUrl(q.authorAvatar),
-                        text = q.bodyText.ifBlank { q.text },
-                        images = imgUrls(q)
-                    )
-                }
-            }
-            if (quoted == null && (mainTweet.text.startsWith("RT @") ||
-                        mainTweet.bodyText.startsWith("RT @") ||
-                        mainTweet.embeddedImages.isNotEmpty())) {
-                quoted = try {
-                    api.fetchEmbeddedTweet(repo, account, mainTweet.file, mainTweet.embeddedImages)
-                } catch (e: Exception) {
-                    currentCoroutineContext().ensureActive()
-                    null
-                }
-            }
-        }
-
-        val replyMap = HashMap<String, MutableList<io.github.twitterarchiver.data.Tweet>>()
-        for (t in tweets) {
-            if (t.isVirtual) continue
-            if (t.isReply && t.conversationId.isNotBlank()) {
-                replyMap.getOrPut(t.conversationId) { ArrayList() }.add(t)
-            }
-        }
-        val ownerReplies = (replyMap[post.tweetId] ?: emptyList())
-            .sortedWith(io.github.twitterarchiver.util.DateUtil
-                .timeComparator(ascending = true) { it.epochMs })
-        val chain = ArrayList<io.github.twitterarchiver.data.ThreadItem>()
-        val seen = HashSet<String>()
-        seen.add(post.tweetId)
-        for (rep in ownerReplies) {
-            val parentId = rep.replyToId
-            if (parentId.isNotBlank() && parentId != post.tweetId && !seen.contains(parentId)) {
-                idIndex[parentId]?.let { parent ->
-                    chain.add(toItem(parent)); seen.add(parentId)
-                }
-            }
-            if (!seen.contains(rep.tweetId)) { chain.add(toItem(rep)); seen.add(rep.tweetId) }
-        }
-
-        crossReplies[post.tweetId]?.forEach { cr ->
-            if (!seen.contains(cr.tweetId)) {
-                val acct = allAccounts.getOrNull(cr.acctIndex)
-                chain.add(io.github.twitterarchiver.data.ThreadItem(
-                    tweetId = cr.tweetId,
-                    authorName = acct?.n ?: AppStrings[R.string.unknown_account],
-                    authorUsername = acct?.u ?: "",
-                    authorAvatarUrl = if (acct != null && acct.av.isNotBlank())
-                        "${io.github.twitterarchiver.data.Config.snapshotsBase(acct.r, acct.a)}/avatar/${acct.av}" else "",
-                    text = cr.text,
-                    images = emptyList(),
-                    time = cr.time,
-                    isOwner = false,
-                    isQuoted = false
-                ))
-                seen.add(cr.tweetId)
-            }
-        }
-
-        val sorted = chain.sortedWith(io.github.twitterarchiver.util.DateUtil
-            .timeComparator(ascending = true) { it.epochMs })
-        return quoted to sorted
+    suspend fun loadThread(post: GlobalPost): ThreadLoadResult = threadLoader.load(post) {
+        if (ensureCrossReplies()) crossReplies[post.tweetId].orEmpty() to allAccounts else null
     }
 
     /** timeline-recent 拿不到时的兜底：直接走分片清单 */
-    private fun loadFullAsInitial() {
-        viewModelScope.launch {
-            recentLoaded = true
-            _state.update { it.copy(loading = false) }
-            loadFull()
-        }
+    private fun loadFullAsInitial(forceNetwork: Boolean) {
+        _state.update { it.copy(loading = false) }
+        loadFull(forceNetwork)
     }
 
     fun pickDate(date: String) {
-        val month = date.take(7)
-        val shard = meta?.shards?.find { it.month == month }
-        if (month !in loadedMonths && shard != null) {
-            viewModelScope.launch {
-                loadShard(shard)
+        dateJob?.cancel()
+        val months = io.github.twitterarchiver.util.DateUtil.utcMonthsForLocalDate(date)
+        val shards = meta?.shards.orEmpty().filter { it.month in months && it.month !in loadedMonths }
+        if (shards.isNotEmpty()) {
+            val epochs = shards.associate { it.month to generation(it.month) }
+            dateJob = viewModelScope.launch {
+                for (shard in shards) loadShard(shard, expectedEpoch = epochs.getValue(shard.month))
                 activeDate = date
                 applyFilter(_state.value.query)
             }
@@ -422,6 +404,7 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
     }
 
     fun clearDate() {
+        dateJob?.cancel()
         activeDate = null
         applyFilter(_state.value.query)
     }
@@ -452,6 +435,7 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
     private fun applyFilter(q: String) {
         searchJob?.cancel()
         val debounce = q.isNotBlank() && q != lastNarrow?.query
+        _state.update { it.copy(query = q) }
         searchJob = viewModelScope.launch {
             if (debounce) delay(SEARCH_DEBOUNCE_MS.milliseconds)
             val prev = lastNarrow
@@ -511,6 +495,7 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
     }
 
     fun jumpToPost(post: GlobalPost) {
+        dateJob?.cancel()
         val day = post.displayDate
         lastNarrow = null
         activeDate = day.takeIf { it.isNotBlank() }

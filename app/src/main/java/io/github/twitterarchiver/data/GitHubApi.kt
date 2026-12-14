@@ -43,14 +43,16 @@ open class GitHubApi {
         explicitNulls = false
     }
 
-    private val client = HttpClient(OkHttp) {
-        engine {
-            preconfigured = HttpClients.shared
-        }
-        install(ContentNegotiation) { json(this@GitHubApi.json) }
-        install(HttpTimeout) {
-            connectTimeoutMillis = 15_000
-            socketTimeoutMillis = 30_000
+    private val client by lazy {
+        HttpClient(OkHttp) {
+            engine {
+                preconfigured = HttpClients.shared
+            }
+            install(ContentNegotiation) { json(this@GitHubApi.json) }
+            install(HttpTimeout) {
+                connectTimeoutMillis = 15_000
+                socketTimeoutMillis = 30_000
+            }
         }
     }
 
@@ -83,35 +85,48 @@ open class GitHubApi {
         getPages(Config.reposJsonUrl()).body()
 
     /** 近期时间线(timeline-recent.json)。成功则落盘，断网时回读本地副本 */
-    open suspend fun fetchRecentTimeline(): Pair<List<IndexAccount>, List<GlobalPost>> =
+    open suspend fun fetchRecentTimeline(forceNetwork: Boolean = false): Pair<List<IndexAccount>, List<GlobalPost>> =
         withContext(Dispatchers.IO) {
             val cache = AppDirs.root?.let { java.io.File(it, "index_cache/_meta/timeline-recent.json") }
+            val epoch = RecentTimelineCache.epoch()
             try {
                 val bytes = getPages(Config.timelineRecentUrl()).body<ByteArray>()
                 val parsed = parseIndexStream(bytes.inputStream())
-                cache?.let { runCatching { it.parentFile?.mkdirs(); it.writeBytes(bytes) } }
+                currentCoroutineContext().ensureActive()
+                cache?.let { RecentTimelineCache.write(epoch, it, bytes) }
                 parsed
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
+                if (forceNetwork) throw e
                 val local = cache?.takeIf { it.isFile }
                     ?.let { f -> runCatching { parseIndexStream(f.inputStream()) }.getOrNull() }
                 local ?: throw e
             }
         }
 
+    suspend fun fetchFreshTimelineAccounts(): List<IndexAccount> = withContext(Dispatchers.IO) {
+        getPages(Config.timelineRecentUrl()).body<ByteArray>().inputStream().let {
+            parseIndexStream(it).first
+        }
+    }
+
     /**
      * 取分片清单。网络失败时回退到本地副本，冷启动断网也能进全站页。
      */
-    open suspend fun fetchGlobalMeta(): GlobalIndexMeta = withContext(Dispatchers.IO) {
-        val text = try {
-            getPages(Config.globalIndexMetaUrl()).bodyAsText().also {
-                try { GlobalIndexStore.writeMetaRaw(it) } catch (e: Exception) { }
+    open suspend fun fetchGlobalMeta(forceNetwork: Boolean = false): GlobalIndexMeta = withContext(Dispatchers.IO) {
+        try {
+            val text = getPages(Config.globalIndexMetaUrl()).bodyAsText()
+            val parsed = parseGlobalMeta(text)
+            currentCoroutineContext().ensureActive()
+            try { GlobalIndexStore.writeMetaRaw(text) } catch (e: Exception) {
+                android.util.Log.w("GitHubApi", "Global meta cache write failed", e)
             }
+            parsed
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
-            GlobalIndexStore.readMetaRaw() ?: throw e
+            if (forceNetwork) throw e
+            parseGlobalMeta(GlobalIndexStore.readMetaRaw() ?: throw e)
         }
-        parseGlobalMeta(text)
     }
 
     /**
@@ -120,29 +135,43 @@ open class GitHubApi {
     open suspend fun fetchGlobalShard(
         shard: GlobalShard,
         accounts: List<IndexAccount>,
+        expectedGeneration: Long = GlobalIndexStore.generation(shard.month),
         onProgress: ((Long) -> Unit)? = null
     ): List<GlobalPost> = withContext(Dispatchers.IO) {
-        val cached = GlobalIndexStore.freshBytes(shard)
+        val snapshot = GlobalIndexStore.readSnapshot(shard.month)
+        val cached = snapshot?.takeIf { it.first.shard.hash == shard.hash && it.second.size.toLong() == shard.bytes }?.second
+            ?: GlobalIndexStore.legacyFreshBytes(shard)
         val bytes = cached ?: run {
-            val stream = getPages(Config.globalIndexShardUrl(shard.month))
-                .bodyAsChannel().toInputStream()
-            val out = java.io.ByteArrayOutputStream(shard.bytes.toInt().coerceAtLeast(8192))
-            val buf = ByteArray(64 * 1024)
-            var read = stream.read(buf)
-            while (read >= 0) {
-                out.write(buf, 0, read)
-                onProgress?.invoke(out.size().toLong())
-                read = stream.read(buf)
+            val out = java.io.ByteArrayOutputStream(shard.bytes.coerceIn(8192L, 1048576L).toInt())
+            getPages(Config.globalIndexShardUrl(shard.month)).bodyAsChannel().toInputStream().use { stream ->
+                val buf = ByteArray(64 * 1024)
+                var read = stream.read(buf)
+                while (read >= 0) {
+                    currentCoroutineContext().ensureActive()
+                    out.write(buf, 0, read)
+                    onProgress?.invoke(out.size().toLong())
+                    read = stream.read(buf)
+                }
             }
             val fresh = out.toByteArray()
-            if (shard.hash.isNotBlank() && GlobalIndexStore.hashOf(fresh) != shard.hash) {
+            if (fresh.size.toLong() != shard.bytes || GlobalIndexStore.hashOf(fresh) != shard.hash) {
                 throw java.io.IOException("分片 ${shard.month} 内容校验失败，可能下载不完整")
             }
-            try { GlobalIndexStore.writeShard(shard.month, fresh) } catch (e: Exception) { }
             fresh
         }
         onProgress?.invoke(bytes.size.toLong())
-        parsePostsStream(bytes.inputStream(), accounts)
+        val posts = parsePostsStream(bytes.inputStream(), accounts)
+        if (posts.size != shard.count) throw java.io.IOException("分片 ${shard.month} 条数校验失败")
+        currentCoroutineContext().ensureActive()
+        if (cached == null || snapshot?.first != ShardSnapshot(shard, accounts)) {
+            GlobalIndexStore.writeShard(shard, accounts, bytes, expectedGeneration)
+        }
+        posts
+    }
+
+    internal suspend fun fetchStaleGlobalShard(month: String): List<GlobalPost>? = withContext(Dispatchers.IO) {
+        val (snapshot, bytes) = GlobalIndexStore.readSnapshot(month) ?: return@withContext null
+        parsePostsStream(bytes.inputStream(), snapshot.accounts).takeIf { it.size == snapshot.shard.count }
     }
 
     /**
@@ -151,47 +180,69 @@ open class GitHubApi {
      * 同时留在内存导致 OOM（旧实现 parseToJsonElement 会一次性建整棵树）。
      */
     private fun parseIndexStream(input: java.io.InputStream): Pair<List<IndexAccount>, List<GlobalPost>> {
-        val accts = ArrayList<IndexAccount>()
-        val posts = ArrayList<GlobalPost>()
+        var accounts: List<IndexAccount>? = null
+        var posts: List<GlobalPost>? = null
+        var deferredAccounts = false
         android.util.JsonReader(input.reader(Charsets.UTF_8)).use { reader ->
             reader.beginObject()
             while (reader.hasNext()) {
                 when (reader.nextName()) {
                     "accts" -> {
-                        reader.beginArray()
-                        while (reader.hasNext()) {
-                            reader.beginObject()
-                            var r = ""; var a = ""; var u = ""; var n = ""; var av = ""
-                            while (reader.hasNext()) {
-                                when (reader.nextName()) {
-                                    "r" -> r = reader.nextString()
-                                    "a" -> a = reader.nextString()
-                                    "u" -> u = reader.nextString()
-                                    "n" -> n = reader.nextString()
-                                    "av" -> av = reader.nextString()
-                                    else -> reader.skipValue()
-                                }
-                            }
-                            reader.endObject()
-                            accts.add(IndexAccount(r = r, a = a, u = u, n = n, av = av))
-                        }
-                        reader.endArray()
+                        check(accounts == null) { "Duplicate account table" }
+                        accounts = readAccounts(reader)
                     }
                     "posts" -> {
-                        reader.beginArray()
-                        while (reader.hasNext()) readPost(reader, accts)?.let { posts.add(it) }
-                        reader.endArray()
+                        check(posts == null) { "Duplicate posts array" }
+                        deferredAccounts = accounts == null
+                        posts = readPosts(reader, accounts)
                     }
                     else -> reader.skipValue()
                 }
             }
             reader.endObject()
+            check(reader.peek() == android.util.JsonToken.END_DOCUMENT)
         }
-        return accts to posts
+        val table = requireNotNull(accounts) { "Missing account table" }
+        val records = requireNotNull(posts) { "Missing posts array" }
+        return table to if (deferredAccounts) records.map { post ->
+            post.copy(account = requireNotNull(table.getOrNull(post.acctIndex)) { "Invalid account index" })
+        } else records
+    }
+
+    private fun readAccounts(reader: android.util.JsonReader): List<IndexAccount> {
+        val accounts = ArrayList<IndexAccount>()
+        reader.beginArray()
+        while (reader.hasNext()) {
+            reader.beginObject()
+            var r = ""; var a = ""; var u = ""; var n = ""; var av = ""
+            while (reader.hasNext()) {
+                when (reader.nextName()) {
+                    "r" -> r = reader.nextString()
+                    "a" -> a = reader.nextString()
+                    "u" -> u = reader.nextString()
+                    "n" -> n = reader.nextString()
+                    "av" -> av = reader.nextString()
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+            require(r.isNotBlank() && a.isNotBlank()) { "Invalid account identity" }
+            accounts.add(IndexAccount(r = r, a = a, u = u, n = n, av = av))
+        }
+        reader.endArray()
+        return accounts
+    }
+
+    private fun readPosts(reader: android.util.JsonReader, accounts: List<IndexAccount>?): List<GlobalPost> {
+        val posts = ArrayList<GlobalPost>()
+        reader.beginArray()
+        while (reader.hasNext()) posts.add(readPost(reader, accounts))
+        reader.endArray()
+        return posts
     }
 
     /** 一条 post：[idx, text, tweetId, time, [media], replyCount, hasQuote] */
-    private fun readPost(reader: android.util.JsonReader, accts: List<IndexAccount>): GlobalPost? {
+    private fun readPost(reader: android.util.JsonReader, accts: List<IndexAccount>?): GlobalPost {
         reader.beginArray()
         var idx = -1; var text = ""; var tweetId = ""; var time = ""
         val media = ArrayList<String>(); var replyCount = 0; var hasQuote = false
@@ -216,7 +267,9 @@ open class GitHubApi {
             pos++
         }
         reader.endArray()
-        val acct = accts.getOrNull(idx) ?: return null
+        require(idx >= 0 && tweetId.isNotBlank()) { "Invalid post identity" }
+        val acct = if (accts == null) IndexAccount()
+        else requireNotNull(accts.getOrNull(idx)) { "Invalid account index" }
         return GlobalPost(idx, text, tweetId, time, media, replyCount, hasQuote, acct)
     }
 
@@ -225,19 +278,19 @@ open class GitHubApi {
         input: java.io.InputStream,
         accounts: List<IndexAccount>
     ): List<GlobalPost> {
-        val posts = ArrayList<GlobalPost>()
+        var posts: List<GlobalPost>? = null
         android.util.JsonReader(input.reader(Charsets.UTF_8)).use { reader ->
             reader.beginObject()
             while (reader.hasNext()) {
                 if (reader.nextName() == "posts") {
-                    reader.beginArray()
-                    while (reader.hasNext()) readPost(reader, accounts)?.let { posts.add(it) }
-                    reader.endArray()
+                    check(posts == null) { "Duplicate posts array" }
+                    posts = readPosts(reader, accounts)
                 } else reader.skipValue()
             }
             reader.endObject()
+            check(reader.peek() == android.util.JsonToken.END_DOCUMENT)
         }
-        return posts
+        return requireNotNull(posts) { "Missing posts array" }
     }
 
     /** 拉取某账号的推文索引 */
@@ -284,12 +337,9 @@ open class GitHubApi {
         repo: String, account: String, file: String, embeddedImages: List<String>
     ): QuotedTweet? {
         if (file.isBlank()) return null
-        val html = try {
-            getPages(Config.tweetHtmlUrl(repo, account, file)).bodyAsText()
-        } catch (e: Exception) {
-            currentCoroutineContext().ensureActive()
-            return null
-        }
+        val response = client.get(Config.tweetHtmlUrl(repo, account, file))
+        if (!checkFileStatus(response.status)) return null
+        val html = response.bodyAsText()
 
         val i = html.indexOf("class=\"embedded-tweet-container\"")
         if (i < 0) return null
@@ -354,7 +404,7 @@ open class GitHubApi {
                     }
                     reader.endArray()
                     list += CrossReply(
-                        acctIndex = f.getOrNull(0)?.toIntOrNull() ?: 0,
+                        acctIndex = f.getOrNull(0)?.toIntOrNull() ?: -1,
                         tweetId = f.getOrNull(1) ?: "",
                         text = f.getOrNull(2) ?: "",
                         time = f.getOrNull(3) ?: "",
@@ -378,26 +428,27 @@ open class GitHubApi {
      * bannerPath 由调用方从已读的 profile 传入，避免重复读 profile.json。
      */
     suspend fun bannerExists(repo: String, account: String, bannerPath: String): Boolean {
-        return try {
-            val path = MediaUtil.sanitizeRelPath(bannerPath.trim())
-            if (path.isBlank()) return false
-            val base = Config.snapshotsBase(repo, account)
-            val fileName = path.substringAfterLast('/')
-            client.head("$base/avatar/$fileName").status.isSuccess()
-        } catch (e: Exception) {
-            currentCoroutineContext().ensureActive()
-            false
-        }
+        val path = MediaUtil.sanitizeRelPath(bannerPath.trim())
+        if (path.isBlank()) return false
+        val base = Config.snapshotsBase(repo, account)
+        val fileName = path.substringAfterLast('/')
+        return checkFileStatus(client.head("$base/avatar/$fileName").status)
     }
 
     /** 存档目录下某文件是否存在（Pages 直连，不耗 API 配额） */
-    suspend fun snapshotFileExists(repo: String, account: String, relPath: String): Boolean = try {
+    suspend fun snapshotFileExists(repo: String, account: String, relPath: String): Boolean {
         val p = MediaUtil.sanitizeRelPath(relPath.trim())
-        p.isNotBlank() && client.head("${Config.snapshotsBase(repo, account)}/$p").status.isSuccess()
-    } catch (e: Exception) {
-        currentCoroutineContext().ensureActive()
-        false
+        return p.isNotBlank() && checkFileStatus(client.head("${Config.snapshotsBase(repo, account)}/$p").status)
     }
+
+    private fun checkFileStatus(status: HttpStatusCode): Boolean = when {
+        status.isSuccess() -> true
+        status == HttpStatusCode.NotFound -> false
+        else -> throw java.io.IOException("HTTP ${status.value}")
+    }
+
+    private suspend fun operationFailure(resp: io.ktor.client.statement.HttpResponse): GitHubOperationException =
+        GitHubOperationException(resp.status.value, describeError(resp), resp.headers["X-RateLimit-Remaining"], resp.headers["Retry-After"])
 
     /** 组织下是否已有该仓库。true=已存在，false=可用，null=查不到（网络/权限问题） */
     suspend fun repoExists(pat: String, name: String): Boolean? = try {
@@ -484,7 +535,7 @@ open class GitHubApi {
         }
         if (resp.status.isSuccess() || resp.status == HttpStatusCode.Created)
             Result.success(Unit)
-        else Result.failure(Exception(describeError(resp)))
+        else Result.failure(operationFailure(resp))
     } catch (e: Exception) {
         currentCoroutineContext().ensureActive()
         Result.failure(e)
@@ -572,7 +623,7 @@ open class GitHubApi {
             setBody(body)
         }
         if (resp.status.isSuccess()) Result.success(Unit)
-        else Result.failure(Exception(describeError(resp)))
+        else Result.failure(operationFailure(resp))
     } catch (e: Exception) {
         currentCoroutineContext().ensureActive()
         Result.failure(e)
@@ -606,15 +657,14 @@ open class GitHubApi {
         try {
             val all = mutableListOf<OrgRepo>()
             var page = 1
-            while (page <= 20) {
+            while (true) {
                 val resp = client.get(Config.apiOrgRepos(page)) {
                     header("Authorization", "Bearer $pat")
                     header("Accept", "application/vnd.github+json")
                     header("X-GitHub-Api-Version", "2022-11-28")
                 }
                 if (!resp.status.isSuccess()) {
-                    return@withContext if (all.isEmpty()) Result.failure(Exception(describeError(resp)))
-                    else Result.success(all)
+                    return@withContext Result.failure(Exception(describeError(resp)))
                 }
                 val batch = json.decodeFromString<List<OrgRepo>>(resp.bodyAsText())
                 all += batch
@@ -655,7 +705,7 @@ open class GitHubApi {
                 val body = json.decodeFromString<WorkflowRunsResponse>(resp.bodyAsText())
                 Result.success(body.workflowRuns)
             } else {
-                Result.failure(Exception(describeError(resp)))
+                Result.failure(operationFailure(resp))
             }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
@@ -688,7 +738,9 @@ open class GitHubApi {
             if (resp.status == HttpStatusCode.NoContent || resp.status.isSuccess()) {
                 Result.success(Unit)
             } else {
-                Result.failure(Exception(explainDispatchError(resp.status, resp.bodyAsText(), workflow, inputs)))
+                Result.failure(GitHubOperationException(resp.status.value,
+                    explainDispatchError(resp.status, resp.bodyAsText(), workflow, inputs),
+                    resp.headers["X-RateLimit-Remaining"], resp.headers["Retry-After"]))
             }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
@@ -735,9 +787,14 @@ open class GitHubApi {
             header("Accept", "application/vnd.github+json")
             header("X-GitHub-Api-Version", "2022-11-28")
         }
-        resp.status.isSuccess()
+        when {
+            resp.status.isSuccess() -> true
+            resp.status == HttpStatusCode.NotFound -> false
+            else -> throw operationFailure(resp)
+        }
     } catch (e: Exception) {
         currentCoroutineContext().ensureActive()
+        if (e is GitHubOperationException && e.permanent) throw e
         false
     }
 
@@ -814,7 +871,7 @@ open class GitHubApi {
             setBody(buildJsonObject { put("state", "closed") })
         }
         if (resp.status.isSuccess()) Result.success(Unit)
-        else Result.failure(Exception(describeError(resp)))
+        else Result.failure(operationFailure(resp))
     } catch (e: Exception) {
         currentCoroutineContext().ensureActive()
         Result.failure(e)
@@ -822,14 +879,18 @@ open class GitHubApi {
 
     /** 管理员拉取所有存档申请（open 状态的 Issue） */
     suspend fun fetchArchiveRequests(pat: String): List<GitHubIssue> {
-        return try {
-            client.get("${Config.apiRequestIssues()}?state=open&per_page=100") {
+        val all = ArrayList<GitHubIssue>()
+        var page = 1
+        while (true) {
+            val resp = client.get("${Config.apiRequestIssues()}?state=open&per_page=100&page=$page") {
                 header("Authorization", "Bearer $pat")
                 header("Accept", "application/vnd.github+json")
-            }.body()
-        } catch (e: Exception) {
-            currentCoroutineContext().ensureActive()
-            emptyList()
+            }
+            if (!resp.status.isSuccess()) throw java.io.IOException(describeError(resp))
+            val batch = resp.body<List<GitHubIssue>>()
+            all += batch.filter { it.pullRequest == null }
+            if (batch.size < 100) return all
+            page++
         }
     }
 
@@ -849,22 +910,36 @@ open class GitHubApi {
             fun str(o: kotlinx.serialization.json.JsonObject, k: String) =
                 (o[k] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull ?: ""
             fun num(o: kotlinx.serialization.json.JsonObject, k: String) =
-                (o[k] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: 0L
+                requireNotNull((o[k] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.toLongOrNull()) {
+                    "Missing or invalid number: $k"
+                }
 
+            require(root["accts"] is kotlinx.serialization.json.JsonArray)
+            require(root["shards"] is kotlinx.serialization.json.JsonArray)
             val accts = (root["accts"] as? kotlinx.serialization.json.JsonArray)?.mapNotNull { el ->
-                val o = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
-                IndexAccount(str(o, "r"), str(o, "a"), str(o, "u"), str(o, "n"), str(o, "av"))
+                val o = el as? kotlinx.serialization.json.JsonObject ?: error("Invalid account entry")
+                IndexAccount(str(o, "r"), str(o, "a"), str(o, "u"), str(o, "n"), str(o, "av")).also {
+                    require(it.r.isNotBlank() && it.a.isNotBlank())
+                }
             } ?: emptyList()
 
             val shards = (root["shards"] as? kotlinx.serialization.json.JsonArray)?.mapNotNull { el ->
-                val o = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
+                val o = el as? kotlinx.serialization.json.JsonObject ?: error("Invalid shard entry")
                 val m = str(o, "month")
-                if (m.isBlank()) null
-                else GlobalShard(m, num(o, "count").toInt(), num(o, "bytes"), str(o, "hash"))
+                val count = num(o, "count")
+                val bytes = num(o, "bytes")
+                require(Regex("^[0-9]{4}-(0[1-9]|1[0-2])$").matches(m))
+                require(count in 0..Int.MAX_VALUE.toLong() && bytes >= 0)
+                val hash = str(o, "hash")
+                require(Regex("^[a-f0-9]{16}$").matches(hash))
+                GlobalShard(m, count.toInt(), bytes, hash)
             }?.sortedByDescending { it.month } ?: emptyList()
 
+            val total = num(root, "total")
+            require(total in 0..Int.MAX_VALUE.toLong() && shards.sumOf { it.count.toLong() } == total)
+            require(shards.distinctBy { it.month }.size == shards.size)
             return GlobalIndexMeta(
-                total = num(root, "total").toInt(),
+                total = total.toInt(),
                 generated = str(root, "generated"),
                 accounts = accts,
                 shards = shards

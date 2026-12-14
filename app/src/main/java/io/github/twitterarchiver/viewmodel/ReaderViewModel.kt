@@ -26,6 +26,8 @@ private const val SEARCH_DEBOUNCE_MS = 200L
 
 data class ReaderState(
     val loading: Boolean = true,
+    val refreshing: Boolean = false,
+    val refreshError: String? = null,
     val profile: Profile = Profile(),
     val allTweets: List<Tweet> = emptyList(),
     val visibleTweets: List<Tweet> = emptyList(),
@@ -44,17 +46,32 @@ class ReaderViewModel(private val repo: Repository = Repository.shared) : ViewMo
     private var repoName = ""
     private var account = ""
 
+    private var loadJob: Job? = null
+
     fun load(repoName: String, account: String, forceRefresh: Boolean = false) {
         this.repoName = repoName
         this.account = account
-        viewModelScope.launch {
+        loadJob?.cancel()
+        if (!forceRefresh) searchJob?.cancel()
+        loadJob = viewModelScope.launch {
             if (!forceRefresh) _state.value = ReaderState(loading = true)
+            else _state.update { it.copy(refreshing = true, refreshError = null) }
             try {
-                val profile = repo.getProfile(repoName, account, forceRefresh)
+                val profile = try {
+                    repo.getProfile(repoName, account, forceRefresh)
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (!forceRefresh) throw e
+                    android.util.Log.w("ReaderViewModel", "Profile refresh failed", e)
+                    _state.value.profile
+                }
                 val tweets = repo.getTweets(repoName, account, forceRefresh)
                     .filter { it.hasFile || it.isVirtual }
+                searchJob?.cancel()
                 _state.update { prev -> prev.copy(
                     loading = false,
+                    refreshing = false,
+                    refreshError = null,
                     error = null,
                     profile = profile,
                     allTweets = tweets,
@@ -62,15 +79,21 @@ class ReaderViewModel(private val repo: Repository = Repository.shared) : ViewMo
                 ) }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
-                if (forceRefresh) _state.update { it.copy(loading = false) }
+                if (forceRefresh) _state.update {
+                    it.copy(loading = false, refreshing = false,
+                        refreshError = AppStrings.get(R.string.load_failed, e.message.orEmpty()))
+                }
                 else _state.value = ReaderState(loading = false, error = AppStrings.get(R.string.load_failed, e.message.orEmpty()))
             }
         }
     }
 
+    fun clearRefreshError() { _state.update { it.copy(refreshError = null) } }
+
     private fun localDayOf(t: Tweet): String = DateUtil.localDateOf(t.epochMs, t.timestamp)
 
     fun selectDay(day: String?) {
+        searchJob?.cancel()
         _state.update { s ->
             val list = if (day == null) s.allTweets else s.allTweets.filter { localDayOf(it) == day }
             s.copy(
@@ -86,6 +109,7 @@ class ReaderViewModel(private val repo: Repository = Repository.shared) : ViewMo
 
     fun search(q: String) {
         searchJob?.cancel()
+        _state.update { it.copy(searchQuery = q) }
         if (q.isBlank()) {
             selectDay(_state.value.activeDay)
             _state.update { it.copy(searchQuery = "") }
@@ -95,10 +119,10 @@ class ReaderViewModel(private val repo: Repository = Repository.shared) : ViewMo
             delay(SEARCH_DEBOUNCE_MS.milliseconds)
             val s = _state.value
             val hit = withContext(Dispatchers.Default) { matchQuery(s.allTweets, q) }
-            _state.update { it.copy(
-                searchQuery = q,
-                visibleTweets = sortTweets(hit, s.ascending)
-            ) }
+            _state.update { current ->
+                if (current.allTweets !== s.allTweets || current.searchQuery != q) current
+                else current.copy(visibleTweets = sortTweets(hit, current.ascending))
+            }
         }
     }
 

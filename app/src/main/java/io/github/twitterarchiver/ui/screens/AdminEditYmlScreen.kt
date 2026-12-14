@@ -27,6 +27,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +53,11 @@ fun AdminEditYmlScreen(
     var sha by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val resources = androidx.compose.ui.platform.LocalResources.current
+    androidx.activity.compose.BackHandler(enabled = saving) {}
 
     LaunchedEffect(repo, path) {
         loading = true
@@ -68,18 +75,33 @@ fun AdminEditYmlScreen(
             TopAppBar(
                 title = { Text(path.substringAfterLast('/'), fontSize = 15.sp) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = onBack, enabled = !saving) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back))
                     }
                 },
                 actions = {
-                    if (!loading) Text(stringResource(R.string.admin_yml_01), fontSize = 14.sp,
+                    if (!loading && error == null && !saving) Text(stringResource(R.string.admin_yml_01), fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.padding(end = 16.dp)
                             .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
                                 RoundedCornerShape(8.dp))
                             .padding(horizontal = 12.dp, vertical = 6.dp)
-                            .clickable { vm.writeFile(repo, path, content, sha); onBack() })
+                            .clickable {
+                                saving = true
+                                scope.launch {
+                                    try {
+                                        vm.writeFile(repo, path, content, sha)
+                                            .onSuccess { onBack() }
+                                            .onFailure {
+                                                val message = if (it is io.github.twitterarchiver.data.GitHubOperationException && it.status == 409)
+                                                    resources.getString(R.string.admin_file_conflict_message, it.message.orEmpty())
+                                                else it.message.orEmpty()
+                                                android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
+                                            }
+                                    } finally { saving = false }
+                                }
+                            })
+                    else if (saving) CircularProgressIndicator(modifier = Modifier.padding(end = 16.dp))
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background,
@@ -98,6 +120,7 @@ fun AdminEditYmlScreen(
                 BasicTextField(
                     value = content,
                     onValueChange = { content = it },
+                    readOnly = saving,
                     textStyle = LocalTextStyle.current.copy(
                         color = MaterialTheme.colorScheme.onBackground,
                         fontSize = 12.sp, fontFamily = FontFamily.Monospace),

@@ -78,7 +78,6 @@ import io.github.twitterarchiver.viewmodel.ReaderViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * 原生个人推文页（照搬 reader.html 的结构与交互）：
@@ -101,6 +100,7 @@ fun AccountFeedScreen(
     bookmarkVm: io.github.twitterarchiver.viewmodel.BookmarkViewModel = viewModel()
 ) {
     val state by readerVm.state.collectAsStateWithLifecycle()
+    val threadRevision by globalVm.threadRevision.collectAsStateWithLifecycle()
     val bookmarks by bookmarkVm.bookmarks.collectAsStateWithLifecycle()
     var tab by remember { mutableIntStateOf(0) } // 0=推文 1=回复
     val listState = externalListState ?: rememberLazyListState()
@@ -182,23 +182,27 @@ fun AccountFeedScreen(
         }
     }
 
-    var refreshing by remember(repo, account) { mutableStateOf(false) }
+    val refreshContext = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(state.refreshError) {
+        state.refreshError?.let {
+            android.widget.Toast.makeText(refreshContext, it, android.widget.Toast.LENGTH_SHORT).show()
+            readerVm.clearRefreshError()
+        }
+    }
 
     val ptrState = androidx.compose.material3.pulltorefresh.rememberPullToRefreshState()
 
     androidx.compose.material3.pulltorefresh.PullToRefreshBox(
-        isRefreshing = refreshing,
+        isRefreshing = state.refreshing,
         onRefresh = {
-            refreshing = true
             NetworkState.clearFailed()
             readerVm.load(repo, account, forceRefresh = true)
-            scope.launch { kotlinx.coroutines.delay(800.milliseconds); refreshing = false }
         },
         state = ptrState,
         indicator = {
             androidx.compose.material3.pulltorefresh.PullToRefreshDefaults.Indicator(
                 state = ptrState,
-                isRefreshing = refreshing,
+                isRefreshing = state.refreshing,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
@@ -345,6 +349,7 @@ fun AccountFeedScreen(
                         post = gp,
                         onAvatarClick = { },
                         onImageClick = onImageClick,
+                        threadRevision = threadRevision,
                         loadThread = { globalVm.loadThread(it) },
                         isBookmarked = bookmarks.any { b -> b.tweetId == gp.tweetId },
                         onBookmark = {

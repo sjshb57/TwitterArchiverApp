@@ -15,7 +15,10 @@ import java.security.MessageDigest
  * 依据 home/manifest/{repo}.json（月度哈希 + 字节区间）做增量更新——
  * 只有发生变化的月份才通过 HTTP Range 重新下载对应字节段。
  */
-class OfflineIndexStore(private val api: GitHubApi) {
+class OfflineIndexStore(
+    private val api: GitHubApi,
+    private val root: () -> File? = { AppDirs.root }
+) {
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -25,10 +28,11 @@ class OfflineIndexStore(private val api: GitHubApi) {
     }
 
     private fun dirFor(repo: String, account: String): File? =
-        AppDirs.root?.let { File(it, "index_cache/$repo/$account") }
+        root()?.let { File(it, "index_cache/$repo/$account") }
 
     private val locks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private val gate = kotlinx.coroutines.sync.Semaphore(MAX_CONCURRENT_LOADS)
+    private val clearLock = Mutex()
 
     suspend fun load(repo: String, account: String, force: Boolean = false): List<Tweet>? =
         gate.withPermit {
@@ -37,14 +41,17 @@ class OfflineIndexStore(private val api: GitHubApi) {
             }
         }
 
-    suspend fun clearAll() {
+    suspend fun clearAll(): Unit = clearLock.withLock {
         var acquired = 0
         try {
             repeat(MAX_CONCURRENT_LOADS) {
                 gate.acquire()
                 acquired++
             }
-            AppDirs.root?.let { File(it, "index_cache").deleteRecursively() }
+            root()?.let { root ->
+                val cache = File(root, "index_cache")
+                check(!cache.exists() || cache.deleteRecursively()) { "Cache deletion failed" }
+            }
         } finally {
             repeat(acquired) { gate.release() }
         }
@@ -53,13 +60,25 @@ class OfflineIndexStore(private val api: GitHubApi) {
     private suspend fun loadLocked(repo: String, account: String, force: Boolean): List<Tweet>? {
         val dir = dirFor(repo, account) ?: return null
         return try {
-            val manifest = api.fetchIndexManifest(repo)
-                ?.takeIf { it.account.isBlank() || it.account == account }
-            if (!force) incrementalSync(dir, repo, account, manifest)?.let { return it }
-            fullDownload(dir, repo, account, manifest)?.let { return it }
+            recoverSwap(dir)
+            migrateLegacy(dir)
+            if (!force) {
+                val manifest = api.fetchIndexManifest(repo)
+                    ?.takeIf { it.account.isBlank() || it.account == account }
+                val incremental = try {
+                    incrementalSync(dir, repo, account, manifest)
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    null
+                }
+                incremental?.let { return it }
+            }
+            fullDownload(dir, repo, account)?.let { return it }
+            if (force) throw java.io.IOException("Index refresh failed")
             readLocal(dir)
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
+            if (force) throw e
             readLocal(dir)
         }
     }
@@ -68,132 +87,188 @@ class OfflineIndexStore(private val api: GitHubApi) {
         dir: File, repo: String, account: String, manifest: IndexManifest?
     ): List<Tweet>? {
         if (manifest == null || !manifest.range || manifest.months.isEmpty()) return null
+        if (manifest.months.keys.any { !MONTH_NAME.matches(it) }) return null
 
         val state = readState(dir)
-        val changed = manifest.months.filter { (m, span) ->
-            state.months[m] != span.hash || !File(dir, "$m.json").isFile
+        val changed = manifest.months.filter { (month, span) ->
+            needsUpdate(dir, state, month, span)
         }
-        val removed = state.months.keys - manifest.months.keys
-        if (changed.isEmpty() && removed.isEmpty()) return readLocal(dir)
+        val matchesManifest = state.months.keys == manifest.months.keys && state.total == manifest.total
+        if (changed.isEmpty() && matchesManifest) {
+            return readLocal(dir)
+        }
 
-        dir.mkdirs()
-        val months = state.months.toMutableMap()
-        for ((month, span) in changed) {
-            val res = api.fetchIndexRange(repo, account, span.offset, span.length)
-                ?: return abortIncremental(dir, months, state.total)
-            val (status, bytes) = res
-            if (status == 200) return saveWhole(dir, bytes, manifest)
-            if (status != 206 || sha16(bytes) != span.hash) {
-                return abortIncremental(dir, months, state.total)
+        val staging = prepareStaging(dir)
+        try {
+            for ((month, span) in manifest.months) {
+                currentCoroutineContext().ensureActive()
+                val target = File(staging, "$month.json")
+                if (month !in changed) {
+                    File(dir, "$month.json").copyTo(target)
+                    continue
+                }
+                val (status, bytes) = api.fetchIndexRange(repo, account, span.offset, span.length)
+                    ?: return null
+                if (status == 200) return saveWhole(dir, bytes)
+                if (status != 206 || bytes.size.toLong() != span.length || sha16(bytes) != span.hash) return null
+                target.writeBytes(bytes)
             }
-            File(dir, "$month.json").writeBytes(bytes)
-            months[month] = span.hash
+            writeState(staging, LocalIndexState(manifest.months.mapValues { it.value.hash }, manifest.total, version = 1))
+            val tweets = readLocal(staging) ?: return null
+            currentCoroutineContext().ensureActive()
+            return if (commitStaging(dir, staging)) tweets else null
+        } finally {
+            staging.deleteRecursively()
         }
-        removed.forEach {
-            File(dir, "$it.json").delete()
-            months.remove(it)
-        }
-        writeState(dir, LocalIndexState(months.toMap(), manifest.total))
-        return readLocal(dir)
     }
 
-    private fun abortIncremental(
-        dir: File, months: Map<String, String>, total: Int
-    ): List<Tweet>? {
-        writeState(dir, LocalIndexState(months.toMap(), total))
-        return null
+    private fun needsUpdate(dir: File, state: LocalIndexState, month: String, span: MonthSpan): Boolean {
+        val file = File(dir, "$month.json")
+        return state.months[month] != span.hash || !file.isFile || sha16(file.readBytes()) != span.hash
     }
 
     private suspend fun fullDownload(
-        dir: File, repo: String, account: String, manifest: IndexManifest?
+        dir: File, repo: String, account: String
     ): List<Tweet>? {
-        val bytes = try {
-            api.fetchIndexBytes(repo, account)
-        } catch (e: Exception) {
-            currentCoroutineContext().ensureActive()
-            return null
-        }
-        return saveWhole(dir, bytes, manifest)
+        val bytes = api.fetchIndexBytes(repo, account)
+        currentCoroutineContext().ensureActive()
+        return saveWhole(dir, bytes)
     }
 
-    private fun saveWhole(dir: File, bytes: ByteArray, manifest: IndexManifest?): List<Tweet>? =
-        splitAndSave(dir, bytes, manifest) ?: parseWhole(bytes)
+    private suspend fun saveWhole(dir: File, bytes: ByteArray): List<Tweet>? =
+        splitAndSave(dir, bytes)
 
     private fun readState(dir: File): LocalIndexState = try {
         json.decodeFromString<LocalIndexState>(File(dir, "_state.json").readText())
     } catch (e: Exception) { LocalIndexState() }
 
-    private fun writeState(dir: File, state: LocalIndexState) {
+    private fun migrateLegacy(dir: File) {
+        if (readState(dir).version != 0) return
+        val tweets = readLocal(dir) ?: return
+        val files = dir.listFiles { file ->
+            file.isFile && MONTH_NAME.matches(file.nameWithoutExtension) && file.extension == "json"
+        } ?: return
+        val hashes = files.associate { it.nameWithoutExtension to sha16(it.readBytes()) }
+        val temp = File(dir, "_state.tmp")
         try {
-            File(dir, "_state.json").writeText(json.encodeToString(LocalIndexState.serializer(), state))
-        } catch (e: Exception) { /* 写不进就下次重来 */ }
+            val migrated = LocalIndexState(hashes, tweets.size, version = 1)
+            temp.writeText(json.encodeToString(LocalIndexState.serializer(), migrated))
+            java.nio.file.Files.move(temp.toPath(), File(dir, "_state.json").toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            temp.delete()
+        }
+    }
+
+    private fun writeState(dir: File, state: LocalIndexState) {
+        File(dir, "_state.json").writeText(json.encodeToString(LocalIndexState.serializer(), state))
     }
 
     /** 读出全部本地月份文件并合并（时间倒序）。缺失/损坏返回 null */
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     private fun readLocal(dir: File): List<Tweet>? {
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") && f.name != "_state.json" }
-            ?.takeIf { it.isNotEmpty() } ?: return null
-        val ordered = files.sortedWith(
-            compareBy<File> { it.name == "unknown.json" }.thenByDescending { it.name }
-        )
+            ?: return null
         return try {
-            val parts = ArrayList<java.io.InputStream>(ordered.size * 2 + 2)
-            parts.add(java.io.ByteArrayInputStream(BRACKET_OPEN))
-            ordered.forEachIndexed { i, f ->
-                if (i > 0) parts.add(java.io.ByteArrayInputStream(COMMA))
-                parts.add(f.inputStream())
+            val state = json.decodeFromString<LocalIndexState>(File(dir, "_state.json").readText())
+            if (!validState(state, files)) return null
+            val ordered = files.sortedWith(
+                compareBy<File> { it.name == "unknown.json" }.thenByDescending { it.name }
+            )
+            val tweets = ArrayList<Tweet>()
+            for (file in ordered) {
+                val bytes = file.readBytes()
+                if (state.version == 1 && sha16(bytes) != state.months[file.nameWithoutExtension]) return null
+                val parts = listOf(BRACKET_OPEN.inputStream(), bytes.inputStream(), BRACKET_CLOSE.inputStream())
+                java.io.SequenceInputStream(java.util.Collections.enumeration(parts)).use { input ->
+                    tweets.addAll(json.decodeFromStream<List<Tweet>>(input))
+                }
             }
-            parts.add(java.io.ByteArrayInputStream(BRACKET_CLOSE))
-            java.io.SequenceInputStream(java.util.Collections.enumeration(parts)).use { input ->
-                json.decodeFromStream<List<Tweet>>(input)
-            }
+            if (state.version == 0) tweets.takeIf { state.total == 0 || it.size == state.total }
+            else tweets.takeIf { it.size == state.total }
         } catch (e: Exception) { null }
     }
 
+    private fun validState(state: LocalIndexState, files: Array<File>): Boolean =
+        state.version in 0..1 && state.total >= 0 &&
+            (state.version == 1 || files.isNotEmpty()) &&
+            files.all { MONTH_NAME.matches(it.nameWithoutExtension) } &&
+            (state.version == 0 && state.months.isEmpty() || files.map { it.nameWithoutExtension }.toSet() == state.months.keys)
+
     private companion object {
         const val MAX_CONCURRENT_LOADS = 32
+        val MONTH_NAME = Regex("^[0-9]{4}-(0[1-9]|1[0-2])$|^unknown$")
 
         val BRACKET_OPEN = "[".toByteArray()
         val BRACKET_CLOSE = "]".toByteArray()
-        val COMMA = ",".toByteArray()
     }
 
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     private fun parseWhole(bytes: ByteArray): List<Tweet>? = try {
-        json.decodeFromString<List<Tweet>>(bytes.decodeToString())
+        bytes.inputStream().use { json.decodeFromStream<List<Tweet>>(it) }
     } catch (e: Exception) { null }
 
     /** 把完整 index.json 字节按月切分落盘并写状态；月份交错等异常返回 null */
-    private fun splitAndSave(dir: File, raw: ByteArray, manifest: IndexManifest?): List<Tweet>? {
-        val spans = splitByMonth(raw) ?: run {
-            File(dir, "_state.json").delete()
-            return null
-        }
-        dir.mkdirs()
-        val staging = File(dir.parentFile, "${dir.name}.staging")
-            .apply { deleteRecursively(); mkdirs() }
-        for ((month, range) in spans) {
-            File(staging, "$month.json").writeBytes(raw.copyOfRange(range.first, range.last + 1))
-        }
-        writeState(
-            staging, LocalIndexState(
-                months = manifest?.months?.mapValues { it.value.hash }.orEmpty(),
-                total = manifest?.total ?: 0,
-            )
-        )
-
-        val trash = File(dir.parentFile, "${dir.name}.trash")
-        trash.deleteRecursively()
-        val swapped = (!dir.exists() || dir.renameTo(trash)) && staging.renameTo(dir)
-        trash.deleteRecursively()
-        if (!swapped) {
-            staging.listFiles()?.forEach { it.copyTo(File(dir, it.name), overwrite = true) }
+    private suspend fun splitAndSave(dir: File, raw: ByteArray): List<Tweet>? {
+        val tweets = parseWhole(raw) ?: return null
+        val spans = splitByMonth(raw, tweets) ?: listOf("unknown" to
+            (raw.indexOfFirst { it == '['.code.toByte() } + 1 until raw.indexOfLast { it == ']'.code.toByte() }))
+        val staging = prepareStaging(dir)
+        try {
+            val hashes = spans.associate { (month, range) ->
+                val bytes = raw.copyOfRange(range.first, range.last + 1)
+                File(staging, "$month.json").writeBytes(bytes)
+                month to sha16(bytes)
+            }
+            writeState(staging, LocalIndexState(hashes, tweets.size, version = 1))
+            currentCoroutineContext().ensureActive()
+            if (!commitStaging(dir, staging)) throw java.io.IOException("Index cache replacement failed")
+            return tweets
+        } finally {
             staging.deleteRecursively()
         }
-        return readLocal(dir)
     }
 
-    private fun splitByMonth(raw: ByteArray): List<Pair<String, IntRange>>? {
+    private fun prepareStaging(dir: File): File =
+        File(dir.parentFile, "${dir.name}.staging").apply {
+            check(!exists() || deleteRecursively())
+            check(mkdirs() || isDirectory)
+        }
+
+    private fun recoverSwap(dir: File) {
+        val trash = File(dir.parentFile, "${dir.name}.trash")
+        val staging = File(dir.parentFile, "${dir.name}.staging")
+        if (!trash.exists() && !staging.exists()) return
+        if (dir.exists() && readLocal(dir) != null) {
+            if (trash.exists()) trash.deleteRecursively()
+        } else {
+            val recovery = when {
+                trash.exists() && readLocal(trash) != null -> trash
+                staging.exists() && readLocal(staging) != null -> staging
+                else -> null
+            }
+            if (recovery != null) {
+                check(!dir.exists() || dir.deleteRecursively())
+                check(recovery.renameTo(dir))
+                if (trash.exists()) trash.deleteRecursively()
+            }
+        }
+        if (staging.exists()) staging.deleteRecursively()
+    }
+
+    private fun commitStaging(dir: File, staging: File): Boolean {
+        val trash = File(dir.parentFile, "${dir.name}.trash")
+        if (trash.exists() && !trash.deleteRecursively()) return false
+        if (dir.exists() && !dir.renameTo(trash)) return false
+        if (!staging.renameTo(dir)) {
+            if (trash.exists()) check(trash.renameTo(dir))
+            return false
+        }
+        trash.deleteRecursively()
+        return true
+    }
+
+    private fun splitByMonth(raw: ByteArray, tweets: List<Tweet>): List<Pair<String, IntRange>>? {
         var i = raw.indexOfFirst { it == '['.code.toByte() }
         if (i < 0) return null
         i++
@@ -202,62 +277,55 @@ class OfflineIndexStore(private val api: GitHubApi) {
         var curMonth: String? = null
         var blockStart = -1
         var blockEnd = -1
+        var record = 0
 
         while (i < raw.size) {
-            val b = raw[i].toInt()
-            if (b == ','.code || b == ' '.code || b == '\n'.code || b == '\r'.code || b == '\t'.code) { i++; continue }
-            if (b == ']'.code) break
-            if (b != '{'.code) return null
-
-            val start = i
-            var depth = 0
-            var inStr = false
-            var esc = false
-            while (i < raw.size) {
-                val c = raw[i].toInt()
-                if (inStr) {
-                    when {
-                        esc -> esc = false
-                        c == '\\'.code -> esc = true
-                        c == '"'.code -> inStr = false
-                    }
-                } else when (c) {
-                    '"'.code -> inStr = true
-                    '{'.code -> depth++
-                    '}'.code -> { depth--; if (depth == 0) { i++; break } }
-                }
-                i++
-            }
-            val end = i
-            val month = extractMonth(raw, start, end)
-
-            if (month != curMonth) {
-                if (month in seen) return null
+            val b = raw[i].toInt().toChar()
+            if (b == ',' || b.isWhitespace()) { i++; continue }
+            if (b == ']') {
+                if (record != tweets.size) return null
                 curMonth?.let { spans.add(it to IntRange(blockStart, blockEnd - 1)) }
-                seen.add(month)
+                return spans
+            }
+            if (b != '{') return null
+            val end = objectEnd(raw, i) ?: return null
+            val tweet = tweets.getOrNull(record++) ?: return null
+            val month = tweet.timestamp.ifBlank { tweet.date }.take(7)
+                .takeIf { MONTH_NAME.matches(it) } ?: "unknown"
+            if (month != curMonth) {
+                if (!seen.add(month)) return null
+                curMonth?.let { spans.add(it to IntRange(blockStart, blockEnd - 1)) }
                 curMonth = month
-                blockStart = start
+                blockStart = i
             }
             blockEnd = end
+            i = end
         }
-        curMonth?.let { spans.add(it to IntRange(blockStart, blockEnd - 1)) }
-        return spans
+        return null
     }
 
-    private val tsKey = "\"timestamp\":\"".toByteArray()
-
-    /** 在记录字节段里找 "timestamp":"YYYY-MM…，取前 7 位；找不到归 unknown */
-    private fun extractMonth(raw: ByteArray, from: Int, to: Int): String {
-        var i = from
-        val limit = to - tsKey.size - 7
-        outer@ while (i <= limit) {
-            for (j in tsKey.indices) {
-                if (raw[i + j] != tsKey[j]) { i++; continue@outer }
+    private fun objectEnd(raw: ByteArray, start: Int): Int? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in start until raw.size) {
+            val c = raw[i].toInt().toChar()
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+            } else when (c) {
+                '"' -> inString = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return i + 1
+                }
             }
-            val s = String(raw, i + tsKey.size, 7)
-            return if (s.length == 7 && s[4] == '-' && s.take(4).all { it.isDigit() }) s else "unknown"
         }
-        return "unknown"
+        return null
     }
 
     private fun sha16(bytes: ByteArray): String =

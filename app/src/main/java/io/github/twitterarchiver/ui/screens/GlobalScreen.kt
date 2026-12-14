@@ -53,8 +53,9 @@ fun GlobalScreen(
     bookmarkVm: io.github.twitterarchiver.viewmodel.BookmarkViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val threadRevision by vm.threadRevision.collectAsStateWithLifecycle()
     val bookmarks by bookmarkVm.bookmarks.collectAsStateWithLifecycle()
-    var queryInput by remember { mutableStateOf("") }
+    val queryInput = state.query
 
     LaunchedEffect(state.jumpTarget, state.visible) {
         val id = state.jumpTarget ?: return@LaunchedEffect
@@ -78,8 +79,8 @@ fun GlobalScreen(
             last >= state.visible.size - 5
         }
     }
-    LaunchedEffect(shouldLoadMore) {
-        if (shouldLoadMore) vm.loadMore()
+    LaunchedEffect(shouldLoadMore, state.visible.size, state.canLoadMore) {
+        if (shouldLoadMore && state.canLoadMore) vm.loadMore()
     }
 
     var refreshing by remember { mutableStateOf(false) }
@@ -157,7 +158,7 @@ fun GlobalScreen(
         // 搜索框（自适应背景）
         io.github.twitterarchiver.ui.components.SearchField(
             value = queryInput,
-            onValueChange = { queryInput = it; vm.search(it) },
+            onValueChange = vm::search,
             placeholder = stringResource(R.string.global_04)
         )
 
@@ -232,7 +233,7 @@ fun GlobalScreen(
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             },
-                            onClick = { queryInput = ""; vm.jumpToPost(post) }
+                            onClick = { vm.jumpToPost(post) }
                         )
                     }
                 } else {
@@ -241,6 +242,7 @@ fun GlobalScreen(
                         post = post,
                         onAvatarClick = { onAvatarClick(post) },
                         onImageClick = onImageClick,
+                        threadRevision = threadRevision,
                         loadThread = { vm.loadThread(it) },
                         isBookmarked = bookmarks.any { it.tweetId == post.tweetId },
                         onBookmark = {
@@ -280,6 +282,8 @@ fun GlobalScreen(
         io.github.twitterarchiver.ui.components.GlobalDateTreeSheet(
             shards = state.shards,
             downloaded = state.downloadedMonths,
+            stale = state.staleMonths,
+            orphanMonths = state.orphanMonths,
             progress = state.monthProgress,
             dayCounts = state.dayCounts,
             activeDate = state.activeDate,

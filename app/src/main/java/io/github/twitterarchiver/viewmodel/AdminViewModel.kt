@@ -24,9 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
-import kotlin.time.Duration.Companion.milliseconds
 
 /** 4 个仪表盘之一 */
 enum class DashRepo(val repo: String, @androidx.annotation.StringRes val titleRes: Int) {
@@ -54,6 +52,7 @@ data class AdminState(
     val missingBanner: List<MissingItem> = emptyList(),
     val missingPinned: List<MissingItem> = emptyList(),
     val missingAvatar: List<MissingItem> = emptyList(),
+    val integrityFailures: List<MissingItem> = emptyList(),
     val newlyCreated: List<String> = emptyList(),
     val pendingSetup: Map<String, PendingSetup> = emptyMap(),
     val checkDone: Boolean = false,
@@ -66,15 +65,6 @@ data class AdminState(
     val rotation: RotationConfig? = null,
     val healthSort: HealthSort = HealthSort.STALE
 )
-
-data class PendingSetup(
-    val repo: String,
-    val since: String,
-    val createdAt: Long
-)
-
-private fun List<MissingItem>.uniqueSorted(): List<MissingItem> =
-    distinctBy { it.repo to it.account }.sortedBy { it.displayName }
 
 data class MissingItem(
     val repo: String,
@@ -97,6 +87,11 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _state = MutableStateFlow(AdminState())
     val state: StateFlow<AdminState> = _state.asStateFlow()
+
+    private val setupManager = ArchiveSetupManager(
+        app, repo, viewModelScope, _state, { patValue },
+        ::pinRepo, ::addNewlyCreated, ::loadRequests
+    )
 
     fun clearMessage() { _state.update { it.copy(message = null) } }
 
@@ -125,9 +120,13 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun clearPat() {
         viewModelScope.launch {
-            store.clearPat()
             patValue = null
-            _state.update { it.copy(hasPat = false, message = str(R.string.admin_token_cleared)) }
+            setupManager.cancelRecovery()
+            requestsJob?.cancel()
+            opJob?.cancel()
+            store.clearPat()
+            _state.update { it.copy(hasPat = false, requests = emptyList(), requestsLoading = false,
+                message = str(R.string.admin_token_cleared)) }
         }
     }
 
@@ -172,7 +171,7 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
                                 val own = runs.filterNot {
                                     (it.name ?: "").contains("pages", ignoreCase = true)
                                 }
-                                val justCreated = _state.value.pendingSetup[name]?.let {
+                                val justCreated = _state.value.pendingSetup[pendingSetupKey(name)]?.let {
                                     System.currentTimeMillis() - it.createdAt < 120_000
                                 } ?: false
                                 result[name] = when {
@@ -289,76 +288,60 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
 
     private var integrityJob: Job? = null
 
-    fun runIntegrityCheck() {
+    fun runIntegrityCheck(failedOnly: Boolean = false) {
         if (integrityJob?.isActive == true) return
         integrityJob = viewModelScope.launch {
-            val archives = _state.value.allArchives.ifEmpty {
-                try { repo.getRepos() } catch (e: Exception) { emptyList() }
+            val previous = _state.value
+            val all = try {
+                previous.allArchives.ifEmpty { repo.getRepos() }
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                _state.update { it.copy(message = str(R.string.admin_accounts_failed, e.message.orEmpty())) }
+                return@launch
             }
+            val failed = previous.integrityFailures.map { it.repo to it.account }.toSet()
+            val archives = if (failedOnly) all.filter { (it.repoName to it.account) in failed } else all
             if (archives.isEmpty()) {
                 _state.update { it.copy(message = str(R.string.admin_no_accounts)) }
                 return@launch
             }
+            val targets = archives.map { it.repoName to it.account }.toSet()
+            fun retained(items: List<MissingItem>) = if (failedOnly) items.filterNot { (it.repo to it.account) in targets }
+                else emptyList()
+            val banner = retained(previous.missingBanner)
+            val pinned = retained(previous.missingPinned)
+            val avatar = retained(previous.missingAvatar)
+            val failures = retained(previous.integrityFailures)
             _state.update { it.copy(
                 checking = true, checkDone = false, checkProgress = 0,
-                checkTotal = archives.size, missingBanner = emptyList(),
-                missingPinned = emptyList(), missingAvatar = emptyList()) }
+                checkTotal = archives.size, missingBanner = banner,
+                missingPinned = pinned, missingAvatar = avatar, integrityFailures = failures) }
 
-            val latestAvatar: Map<String, String> = try {
-                repo.getRecentTimelineAccounts().associate { "${it.r}/${it.a}" to it.av }
-            } catch (e: Exception) { emptyMap() }
+            try {
+                val latestAvatar = try {
+                    repo.getRecentTimelineAccounts().associate { "${it.r}/${it.a}" to it.av }
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    null
+                }
 
-            val noBanner = java.util.concurrent.CopyOnWriteArrayList<MissingItem>()
-            val noPinned = java.util.concurrent.CopyOnWriteArrayList<MissingItem>()
-            val noAvatar = java.util.concurrent.CopyOnWriteArrayList<MissingItem>()
-            var done = 0
-
-            val gate = kotlinx.coroutines.sync.Semaphore(16)
-            val lock = kotlinx.coroutines.sync.Mutex()
-            kotlinx.coroutines.coroutineScope {
-                archives.map { arc ->
-                    async {
-                        gate.withPermit {
-                            try {
-                                val prof = repo.getProfile(arc.repoName, arc.account)
-                                val item = MissingItem(arc.repoName, arc.account, arc.displayName)
-                                if (prof.pinned.isBlank()) noPinned.add(item)
-
-                                val av = latestAvatar["${arc.repoName}/${arc.account}"].orEmpty()
-                                val listAv = arc.avatar.orEmpty().substringAfterLast('/')
-                                    .ifBlank { "avatar.jpg" }
-                                val needAvatarCheck = av.isNotBlank() && av != listAv
-
-                                val bannerJob = async { repo.bannerExists(arc.repoName, arc.account, prof.banner) }
-                                val avatarJob = async {
-                                    needAvatarCheck &&
-                                        !repo.snapshotFileExists(arc.repoName, arc.account, "avatar/$av")
-                                }
-                                if (!bannerJob.await()) noBanner.add(item)
-                                if (avatarJob.await()) noAvatar.add(item.copy(avatarName = av))
-                            } catch (e: Exception) {
-                                currentCoroutineContext().ensureActive()
-                                noBanner.add(MissingItem(arc.repoName, arc.account, str(R.string.admin_read_failed_suffix, arc.displayName)))
-                            }
-                        }
-                        lock.withLock {
-                            done++
-                            _state.update { it.copy(
-                                checkProgress = done,
-                                missingBanner = noBanner.uniqueSorted(),
-                                missingPinned = noPinned.uniqueSorted(),
-                                missingAvatar = noAvatar.uniqueSorted()) }
-                        }
-                    }
-                }.awaitAll()
+                val result = scanArchiveIntegrity(repo, archives, latestAvatar) { report ->
+                    _state.update { it.copy(
+                        checkProgress = report.checked,
+                        missingBanner = banner + report.missingBanner,
+                        missingPinned = pinned + report.missingPinned,
+                        missingAvatar = avatar + report.missingAvatar,
+                        integrityFailures = failures + report.failures
+                    ) }
+                }
+                _state.update { it.copy(checkDone = true, hasCheckedOnce = true) }
+                saveMissingCache(banner + result.missingBanner, pinned + result.missingPinned, avatar + result.missingAvatar)
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                _state.update { it.copy(message = str(R.string.admin_action_failed, e.message.orEmpty())) }
+            } finally {
+                _state.update { it.copy(checking = false) }
             }
-            val mb = noBanner.uniqueSorted()
-            val mp = noPinned.uniqueSorted()
-            val ma = noAvatar.uniqueSorted()
-            _state.update { it.copy(
-                checking = false, checkDone = true, hasCheckedOnce = true,
-                missingBanner = mb, missingPinned = mp, missingAvatar = ma) }
-            saveMissingCache(mb, mp, ma)
         }
     }
 
@@ -385,39 +368,7 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
         val prefs = getApplication<Application>()
             .getSharedPreferences("integrity_check", android.content.Context.MODE_PRIVATE)
         val cur = (prefs.getString("newly_created", "") ?: "").split("\n").filter { it.isNotBlank() }
-        _state.update { it.copy(newlyCreated = cur, pendingSetup = readPendingSetup()) }
-    }
-
-    private fun readPendingSetup(): Map<String, PendingSetup> {
-        val prefs = getApplication<Application>()
-            .getSharedPreferences("integrity_check", android.content.Context.MODE_PRIVATE)
-        return (prefs.getString("pending_setup", "") ?: "").split("\n")
-            .filter { it.isNotBlank() }
-            .mapNotNull { line ->
-                val p = line.split("\t")
-                if (p.size < 3) null
-                else PendingSetup(p[0], p[1], p[2].toLongOrNull() ?: 0L)
-            }
-            .associateBy { it.repo }
-    }
-
-    private fun writePendingSetup(map: Map<String, PendingSetup>) {
-        val prefs = getApplication<Application>()
-            .getSharedPreferences("integrity_check", android.content.Context.MODE_PRIVATE)
-        val text = map.values.joinToString("\n") { "${it.repo}\t${it.since}\t${it.createdAt}" }
-        prefs.edit { putString("pending_setup", text) }
-        _state.update { it.copy(pendingSetup = map) }
-    }
-
-    private fun markPendingSetup(name: String, since: String) {
-        val cur = readPendingSetup().toMutableMap()
-        cur[name] = PendingSetup(name, since, System.currentTimeMillis())
-        writePendingSetup(cur)
-    }
-
-    private fun clearPendingSetup(name: String) {
-        val cur = readPendingSetup().toMutableMap()
-        if (cur.remove(name) != null) writePendingSetup(cur)
+        _state.update { it.copy(newlyCreated = cur, pendingSetup = setupManager.readPendingSetup()) }
     }
 
     fun loadMissingCache() {
@@ -437,6 +388,7 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
             missingBanner = parse("missing_banner"),
             missingPinned = parse("missing_pinned"),
             missingAvatar = parse("missing_avatar"),
+            integrityFailures = parse("integrity_failures"),
             hasCheckedOnce = true) }
     }
 
@@ -452,6 +404,7 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
                 .putString("missing_banner", ser(banner))
                 .putString("missing_pinned", ser(pinned))
                 .putString("missing_avatar", ser(avatar))
+                .putString("integrity_failures", ser(_state.value.integrityFailures))
         }
     }
 
@@ -483,30 +436,36 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
         ) }
     }
 
+    private var opJob: Job? = null
+
     private fun op(successMsg: String, action: suspend (String) -> Result<Unit>) {
         val pat = patValue ?: return
-        viewModelScope.launch {
+        if (_state.value.busy) return
+        opJob = viewModelScope.launch {
             _state.update { it.copy(busy = true) }
-            action(pat)
-                .onSuccess { _state.update { it.copy(busy = false, message = successMsg) } }
-                .onFailure { e ->
-                    _state.update {
-                        it.copy(
-                            busy = false,
-                            message = str(R.string.admin_action_failed, e.message.orEmpty())
-                        )
+            try {
+                action(pat)
+                    .onSuccess { _state.update { it.copy(message = successMsg) } }
+                    .onFailure { e ->
+                        _state.update { it.copy(message = str(R.string.admin_action_failed, e.message.orEmpty())) }
                     }
-                }
+            } finally {
+                _state.update { it.copy(busy = false) }
+            }
         }
     }
 
+    private var requestsJob: Job? = null
+
     fun loadRequests() {
         val pat = patValue ?: return
-        viewModelScope.launch {
+        requestsJob?.cancel()
+        requestsJob = viewModelScope.launch {
             _state.update { it.copy(requestsLoading = true) }
             try {
                 val reqs = repo.getRequests(pat)
-                _state.update { it.copy(requests = reqs, requestsLoading = false) }
+                currentCoroutineContext().ensureActive()
+                if (patValue == pat) _state.update { it.copy(requests = reqs, requestsLoading = false) }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 _state.update { it.copy(requestsLoading = false, message = str(R.string.admin_requests_failed, e.message.orEmpty())) }
@@ -514,146 +473,13 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun approveRequest(number: Int, rawAccount: String) {
-        val pat = patValue ?: return
-        val account = io.github.twitterarchiver.util.AccountUtil.normalize(rawAccount)
-        if (account.isBlank()) {
-            _state.update { it.copy(message = str(R.string.admin_account_empty)) }
-            return
-        }
-        pinRepo(account)
-        viewModelScope.launch {
-            _state.update { it.copy(busy = true) }
-            if (repo.repoExists(pat, account) == true) {
-                _state.update {
-                    it.copy(
-                        busy = false, message = str(R.string.admin_approve_exists, account)
-                    )
-                }
-                return@launch
-            }
-            repo.generateRepo(pat, account)
-                .onSuccess {
-                    addNewlyCreated(account)
-                    markPendingSetup(account, "")
-                    val ok = dispatchSetup(pat, account, "", fromUser = true)
-                    if (ok) {
-                        repo.closeIssue(pat, number)
-                        _state.update { it.copy(
-                            busy = false, message = str(R.string.admin_approved, account)) }
-                    }
-                    loadRequests()
-                }
-                .onFailure { e ->
-                    _state.update {
-                        it.copy(
-                            busy = false,
-                            message = str(R.string.admin_create_failed, e.message.orEmpty())
-                        )
-                    }
-                }
-        }
-    }
-
-    fun rejectRequest(number: Int) {
-        val pat = patValue ?: return
-        viewModelScope.launch {
-            _state.update { it.copy(busy = true) }
-            repo.closeIssue(pat, number)
-                .onSuccess { _state.update { it.copy(busy = false, message = str(R.string.admin_request_rejected)) }; loadRequests() }
-                .onFailure { e ->
-                    _state.update {
-                        it.copy(
-                            busy = false,
-                            message = str(R.string.admin_action_failed, e.message.orEmpty())
-                        )
-                    }
-                }
-        }
-    }
-
-    fun createArchive(rawName: String, since: String) {
-        val pat = patValue ?: return
-        val name = io.github.twitterarchiver.util.AccountUtil.normalize(rawName)
-        if (name.isBlank()) {
-            _state.update { it.copy(message = str(R.string.admin_account_empty)) }
-            return
-        }
-        pinRepo(name)  // 新建的置顶
-        viewModelScope.launch {
-            _state.update { it.copy(busy = true, message = str(R.string.admin_creating_repo)) }
-            repo.generateRepo(pat, name)
-                .onSuccess {
-                    addNewlyCreated(name)
-                    markPendingSetup(name, since)
-                    _state.update { it.copy(message = str(R.string.admin_repo_created)) }
-                    dispatchSetup(pat, name, since, fromUser = true)
-                }
-                .onFailure { e ->
-                    _state.update {
-                        it.copy(
-                            busy = false,
-                            message = str(R.string.admin_create_repo_failed, e.message.orEmpty())
-                        )
-                    }
-                }
-        }
-    }
-
-    private suspend fun awaitSetupReady(pat: String, name: String): Boolean {
-        repeat(27) {
-            if (repo.workflowExists(pat, name, "setup.yml")) return true
-            kotlinx.coroutines.delay(1500.milliseconds)
-        }
-        return false
-    }
-
-    private suspend fun dispatchSetup(
-        pat: String, name: String, since: String, fromUser: Boolean
-    ): Boolean {
-        if (!awaitSetupReady(pat, name)) {
-            _state.update { it.copy(busy = false,
-                message = str(R.string.admin_workflow_not_ready, name)) }
-            return false
-        }
-        var ok = false
-        repo.dispatchWorkflow(pat, name, "setup.yml", mapOf("since" to since))
-            .onSuccess {
-                ok = true
-                clearPendingSetup(name)
-                _state.update { it.copy(busy = false, message = str(R.string.admin_setup_triggered, name)) }
-            }
-            .onFailure { e ->
-                _state.update {
-                    it.copy(
-                        busy = false,
-                        message = if (fromUser) str(
-                            R.string.admin_setup_failed,
-                            name,
-                            e.message.orEmpty()
-                        )
-                        else str(R.string.admin_retry_setup_failed, name, e.message.orEmpty())
-                    )
-                }
-            }
-        return ok
-    }
-
-    fun resumePendingSetups() {
-        val pat = patValue ?: return
-        val pending = _state.value.pendingSetup
-        if (pending.isEmpty()) return
-        viewModelScope.launch {
-            val now = System.currentTimeMillis()
-            for ((name, item) in pending) {
-                if (now - item.createdAt < 120_000) continue
-                val hasRun = repo.fetchWorkflowRuns(pat, name).getOrNull()
-                    ?.any { !(it.name ?: "").contains("pages", ignoreCase = true) } ?: false
-                if (hasRun) { clearPendingSetup(name); continue }
-                dispatchSetup(pat, name, item.since, fromUser = false)
-            }
-        }
-    }
+    fun approveRequest(number: Int, rawAccount: String) = setupManager.approveRequest(number, rawAccount)
+    fun rejectRequest(number: Int) = setupManager.rejectRequest(number)
+    fun createArchive(rawName: String, since: String) = setupManager.createArchive(rawName, since)
+    fun resumePendingSetups() = setupManager.resumePendingSetups()
+    fun retryPendingSetup(name: String) = setupManager.retryPendingSetup(name)
+    fun confirmPendingDispatch(name: String) = setupManager.confirmPendingDispatch(name)
+    fun cancelPendingSetup(name: String) = setupManager.cancelPendingSetup(name)
 
     suspend fun readFile(repoName: String, path: String): Result<Pair<String, String>> {
         val pat = patValue ?: return Result.failure(Exception(str(R.string.admin_no_token)))
@@ -665,11 +491,11 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
         return repo.fetchFileContent(pat, repoName, "accounts/$account/wayback_snapshots/profile.json")
     }
     /** 写 profile.json */
-    fun writeProfile(repoName: String, account: String, content: String, sha: String) =
-        op(str(R.string.admin_profile_updated)) {
-            repo.putFileContent(it, repoName, "accounts/$account/wayback_snapshots/profile.json",
-                content, sha, str(R.string.admin_profile_commit, account))
-        }
+    suspend fun writeProfile(repoName: String, account: String, content: String, sha: String): Result<Unit> {
+        val pat = patValue ?: return Result.failure(Exception(str(R.string.admin_no_token)))
+        return repo.putFileContent(pat, repoName, "accounts/$account/wayback_snapshots/profile.json",
+            content, sha, str(R.string.admin_profile_commit, account))
+    }
     /** 上传 banner（图片 base64） */
     fun uploadBanner(repoName: String, account: String, base64NoWrap: String, sha: String) =
         op(str(R.string.admin_banner_uploaded)) {
@@ -705,6 +531,8 @@ class AdminViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun writeFile(repoName: String, path: String, content: String, sha: String) =
-        op(str(R.string.admin_file_uploaded, path)) { repo.putFileContent(it, repoName, path, content, sha, str(R.string.admin_file_commit, path)) }
+    suspend fun writeFile(repoName: String, path: String, content: String, sha: String): Result<Unit> {
+        val pat = patValue ?: return Result.failure(Exception(str(R.string.admin_no_token)))
+        return repo.putFileContent(pat, repoName, path, content, sha, str(R.string.admin_file_commit, path))
+    }
 }

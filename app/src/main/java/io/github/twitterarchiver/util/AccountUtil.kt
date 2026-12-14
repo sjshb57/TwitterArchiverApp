@@ -25,6 +25,11 @@ object AccountUtil {
 
     /** 推特用户名：1–15 位字母数字下划线 */
     private val HANDLE = Regex("^[A-Za-z0-9_]{1,15}$")
+    private val REQUEST_TITLE = Regex("^存[档檔]申[请請][：:]\\s*(.+)$")
+
+    fun requestHandle(title: String): String? =
+        REQUEST_TITLE.matchEntire(title.trim())?.groupValues?.get(1)
+            ?.let(::normalize)?.takeIf(HANDLE::matches)
 
     /**
      * 规范化后是否是合法用户名。
