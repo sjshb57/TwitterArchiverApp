@@ -50,6 +50,7 @@ import io.github.twitterarchiver.data.GlobalPost
 import io.github.twitterarchiver.data.NetworkState
 import io.github.twitterarchiver.data.QuotedTweet
 import io.github.twitterarchiver.data.ThreadItem
+import io.github.twitterarchiver.data.ThreadLoadResult
 import io.github.twitterarchiver.util.DateUtil.localDateTime
 
 /** 全站推文卡片（含引用原推 + 完整回复链） */
@@ -60,22 +61,37 @@ fun GlobalPostCard(
     onImageClick: (List<String>, Int) -> Unit,
     isBookmarked: Boolean = false,
     onBookmark: () -> Unit = {},
-    loadThread: suspend (GlobalPost) -> Pair<QuotedTweet?, List<ThreadItem>> = { null to emptyList() }
+    threadRevision: Long = 0L,
+    loadThread: suspend (GlobalPost) -> ThreadLoadResult = { ThreadLoadResult(null, emptyList()) }
 ) {
     var expanded by remember(post.tweetId) { mutableStateOf(false) }
     var quoteExpanded by remember(post.tweetId) { mutableStateOf(false) }
-    var loaded by remember(post.tweetId) { mutableStateOf(false) }
     var showShare by remember(post.tweetId) { mutableStateOf(false) }
     var playVideo by remember(post.tweetId) { mutableStateOf<String?>(null) }
-    var quoted by remember(post.tweetId) { mutableStateOf<QuotedTweet?>(null) }
-    var thread by remember(post.tweetId) { mutableStateOf<List<ThreadItem>>(emptyList()) }
-    var loading by remember(post.tweetId) { mutableStateOf(false) }
+    var result by remember(post) { mutableStateOf<ThreadLoadResult?>(null) }
+    var loading by remember(post) { mutableStateOf(false) }
 
-    LaunchedEffect(expanded, quoteExpanded) {
-        if ((expanded || quoteExpanded) && !loaded && !loading) {
+    val quoted = result?.quoted
+    val thread = result?.items.orEmpty()
+    val quoteFailed = !loading && result?.quoteFailed == true
+    val repliesFailed = !loading && result?.repliesIncomplete == true
+    val loaded = result?.let { !it.quoteFailed && !it.repliesIncomplete } == true
+    var loadedRevision by remember(post) { androidx.compose.runtime.mutableLongStateOf(-1L) }
+    var retry by remember(post) { androidx.compose.runtime.mutableIntStateOf(0) }
+    val shouldLoad = expanded || quoteExpanded
+    LaunchedEffect(post, shouldLoad, retry, threadRevision) {
+        if (shouldLoad && (!loaded || loadedRevision != threadRevision)) {
             loading = true
-            val (q, t) = loadThread(post)
-            quoted = q; thread = t; loaded = true; loading = false
+            try {
+                result = loadThread(post)
+                loadedRevision = threadRevision
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                android.util.Log.w("GlobalPostCard", "Thread load failed", e)
+                result = ThreadLoadResult(quoted, thread, quoteFailed = true, repliesIncomplete = true)
+            } finally {
+                loading = false
+            }
         }
     }
 
@@ -142,16 +158,21 @@ fun GlobalPostCard(
                 )
                 AnimatedVisibility(visible = quoteExpanded) {
                     quoted?.let { QuotedCard(it, onImageClick) }
-                        ?: Text(if (loading) stringResource(R.string.loading) else stringResource(R.string.post_card_03),
+                        ?: Text(when {
+                            loading -> stringResource(R.string.loading)
+                            quoteFailed -> stringResource(R.string.thread_load_failed)
+                            else -> stringResource(R.string.post_card_03)
+                        },
                             fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 4.dp))
+                            modifier = Modifier.padding(top = 4.dp)
+                                .then(if (quoteFailed) Modifier.clickable { retry++ } else Modifier))
                 }
             }
 
             Row(Modifier
                 .fillMaxWidth()
                 .padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (post.replyCount > 0 || (loaded && thread.isNotEmpty())) {
+                if (post.replyCount > 0 || thread.isNotEmpty()) {
                     Text(
                         if (expanded) stringResource(R.string.post_card_14) else stringResource(R.string.post_card_07),
                         fontSize = 12.sp, color = MaterialTheme.colorScheme.primary,
@@ -181,12 +202,14 @@ fun GlobalPostCard(
                         )
                         .padding(10.dp)
                 ) {
+                    thread.forEach { item -> ReplyCard(item, onImageClick) }
                     when {
                         loading -> Text(stringResource(R.string.loading), fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        repliesFailed -> Text(stringResource(R.string.thread_load_failed), fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable { retry++ })
                         thread.isEmpty() -> Text(stringResource(R.string.post_card_16), fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        else -> thread.forEach { item -> ReplyCard(item, onImageClick) }
                     }
                 }
             }

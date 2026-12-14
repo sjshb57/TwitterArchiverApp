@@ -109,10 +109,11 @@ fun AdminDetailScreen(
             AllArchivesView(state.allArchives, state.archivesLoading, state.pinnedRepos, state.repoStatus, onOpenArchive, onNewArchive, onDeleteTweets,
                 listState = listState,
                 onCheck = { vm.runIntegrityCheck() },
+                onRetryFailures = { vm.runIntegrityCheck(failedOnly = true) },
                 onFix = { repoName -> onOpenArchive(repoName) },
                 checking = state.checking, checkProgress = state.checkProgress, checkTotal = state.checkTotal,
                 checkDone = state.checkDone, missingBanner = state.missingBanner, missingPinned = state.missingPinned,
-                missingAvatar = state.missingAvatar,
+                missingAvatar = state.missingAvatar, integrityFailures = state.integrityFailures,
                 onFixAvatar = { m -> vm.fixLatestAvatar(m.repo, m.account, m.avatarName) },
                 onClearCheck = { vm.clearCheck() })
         } else {
@@ -267,9 +268,11 @@ private fun AllArchivesView(
     missingBanner: List<io.github.twitterarchiver.viewmodel.MissingItem> = emptyList(),
     missingPinned: List<io.github.twitterarchiver.viewmodel.MissingItem> = emptyList(),
     missingAvatar: List<io.github.twitterarchiver.viewmodel.MissingItem> = emptyList(),
+    integrityFailures: List<io.github.twitterarchiver.viewmodel.MissingItem> = emptyList(),
     onFix: (String) -> Unit = {},
     onFixAvatar: (io.github.twitterarchiver.viewmodel.MissingItem) -> Unit = {},
-    onClearCheck: () -> Unit = {}
+    onClearCheck: () -> Unit = {},
+    onRetryFailures: () -> Unit = {}
 ) {
     var query by remember { mutableStateOf("") }
     val shown = remember(archives, query, pinned, status) {
@@ -296,9 +299,23 @@ private fun AllArchivesView(
             confirmButton = {
                 androidx.compose.material3.TextButton(onClick = onClearCheck) { Text(stringResource(R.string.close)) }
             },
+            dismissButton = {
+                if (integrityFailures.isNotEmpty()) androidx.compose.material3.TextButton(onClick = onRetryFailures) {
+                    Text(stringResource(R.string.admin_integrity_retry))
+                }
+            },
             title = { Text(stringResource(R.string.admin_detail_07), fontSize = 16.sp) },
             text = {
                 LazyColumn(Modifier.heightIn(max = 400.dp)) {
+                    if (integrityFailures.isNotEmpty()) {
+                        item {
+                            Text(stringResource(R.string.admin_integrity_failed, integrityFailures.size),
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                        }
+                        items(integrityFailures, key = { "failed:" + it.repo + "/" + it.account }) { m ->
+                            Text("· ${m.displayName}", fontSize = 12.sp)
+                        }
+                    }
                     item {
                         Text(stringResource(R.string.admin_detail_miss_avatar, missingAvatar.size), fontSize = 13.sp,
                             fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)

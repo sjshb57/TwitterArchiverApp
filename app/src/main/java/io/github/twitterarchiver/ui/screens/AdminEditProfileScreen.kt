@@ -32,6 +32,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +74,11 @@ fun AdminEditProfileScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var sha by remember { mutableStateOf("") }
     var rawJson by remember { mutableStateOf<JsonObject?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val resources = androidx.compose.ui.platform.LocalResources.current
+    androidx.activity.compose.BackHandler(enabled = saving) {}
 
     var name by remember { mutableStateOf("") }
     var bio by remember { mutableStateOf("") }
@@ -106,9 +113,13 @@ fun AdminEditProfileScreen(
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.admin_profile_title, account), fontSize = 15.sp) },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back)) } },
+                navigationIcon = {
+                    IconButton(onClick = onBack, enabled = !saving) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back))
+                    }
+                },
                 actions = {
-                    if (!loading && error == null) Text(stringResource(R.string.save), fontSize = 14.sp,
+                    if (!loading && error == null && !saving) Text(stringResource(R.string.save), fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.padding(end = 16.dp)
                             .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f), RoundedCornerShape(8.dp))
@@ -118,21 +129,30 @@ fun AdminEditProfileScreen(
                                 val base = rawJson
                                 if (base != null) {
                                     val merged = buildJsonObject {
-                                        base.forEach { (k, v) ->
-                                            when (k) {
-                                                "name" -> put("name", name)
-                                                "bio" -> put("bio", bio)
-                                                "location" -> put("location", location)
-                                                "link" -> put("link", link)
-                                                "pinned" -> put("pinned", TweetIdUtil.normalize(pinned))
-                                                else -> put(k, v)
-                                            }
-                                        }
+                                        base.forEach { (k, v) -> put(k, v) }
+                                        put("name", name)
+                                        put("bio", bio)
+                                        put("location", location)
+                                        put("link", link)
+                                        put("pinned", TweetIdUtil.normalize(pinned))
                                     }
-                                    vm.writeProfile(repo, account, prettyJson.encodeToString(JsonObject.serializer(), merged), sha)
-                                    onBack()
+                                    saving = true
+                                    scope.launch {
+                                        try {
+                                            val content = prettyJson.encodeToString(JsonObject.serializer(), merged)
+                                            vm.writeProfile(repo, account, content, sha)
+                                                .onSuccess { onBack() }
+                                                .onFailure {
+                                                    val message = if (it is io.github.twitterarchiver.data.GitHubOperationException && it.status == 409)
+                                                        resources.getString(R.string.admin_file_conflict_message, it.message.orEmpty())
+                                                    else it.message.orEmpty()
+                                                    android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
+                                                }
+                                        } finally { saving = false }
+                                    }
                                 }
                             })
+                    else if (saving) CircularProgressIndicator(modifier = Modifier.padding(end = 16.dp))
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background,
@@ -153,20 +173,20 @@ fun AdminEditProfileScreen(
                     .padding(16.dp)
             ) {
                 Label(stringResource(R.string.admin_profile_03))
-                Field(name, { name = it })
+                Field(name, { name = it }, readOnly = saving)
                 Spacer(Modifier.height(12.dp))
                 Label(stringResource(R.string.admin_profile_04))
-                Field(bio, { bio = it }, multiline = true)
+                Field(bio, { bio = it }, multiline = true, readOnly = saving)
                 Spacer(Modifier.height(12.dp))
                 Label(stringResource(R.string.admin_profile_01))
-                Field(location, { location = it })
+                Field(location, { location = it }, readOnly = saving)
                 Spacer(Modifier.height(12.dp))
                 Label(stringResource(R.string.admin_profile_06))
-                Field(link, { link = it })
+                Field(link, { link = it }, readOnly = saving)
                 Spacer(Modifier.height(12.dp))
                 Label(stringResource(R.string.admin_profile_05))
                 // 粘贴推文链接时自动只取末尾 ID，省去手动删前缀
-                Field(pinned, { pinned = TweetIdUtil.normalize(it) })
+                Field(pinned, { pinned = TweetIdUtil.normalize(it) }, readOnly = saving)
                 Text(stringResource(R.string.admin_profile_02),
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -185,7 +205,7 @@ private fun Label(text: String) {
 }
 
 @Composable
-private fun Field(value: String, onChange: (String) -> Unit, multiline: Boolean = false) {
+private fun Field(value: String, onChange: (String) -> Unit, multiline: Boolean = false, readOnly: Boolean = false) {
     Box(
         Modifier.fillMaxWidth()
             .heightIn(min = if (multiline) 90.dp else 44.dp)
@@ -194,7 +214,7 @@ private fun Field(value: String, onChange: (String) -> Unit, multiline: Boolean 
         contentAlignment = Alignment.TopStart
     ) {
         BasicTextField(
-            value = value, onValueChange = onChange, singleLine = !multiline,
+            value = value, onValueChange = onChange, singleLine = !multiline, readOnly = readOnly,
             textStyle = LocalTextStyle.current.copy(color = MaterialTheme.colorScheme.onBackground, fontSize = 13.sp),
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             modifier = Modifier.fillMaxWidth()

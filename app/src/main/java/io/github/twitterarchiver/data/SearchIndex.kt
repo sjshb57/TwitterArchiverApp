@@ -11,6 +11,10 @@ data class IndexAccount(
     val av: String = ""   // avatar 文件名
 )
 
+internal fun sameAccountOrder(first: List<IndexAccount>?, second: List<IndexAccount>): Boolean =
+    first != null && first.size == second.size &&
+        first.indices.all { i -> first[i].r == second[i].r && first[i].a == second[i].a }
+
 /** 视频扩展名，用于把 media 列表分流到 image/ 与 video/ 两个目录 */
 private val VIDEO_EXTS = setOf("mp4", "m4v", "mov", "webm")
 
@@ -81,6 +85,13 @@ data class ThreadItem(
     val isOwner: Boolean,
     val isQuoted: Boolean,
     val epochMs: Long = io.github.twitterarchiver.util.DateUtil.epochMillis(time)
+)
+
+data class ThreadLoadResult(
+    val quoted: QuotedTweet?,
+    val items: List<ThreadItem>,
+    val quoteFailed: Boolean = false,
+    val repliesIncomplete: Boolean = false
 )
 
 /** 主推文的引用原推（转推/引用显示用） */

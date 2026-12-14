@@ -17,7 +17,7 @@ object DateUtil {
 
     private val LEGACY_WEEKDAY_HEAD = Regex("^[A-Za-z]{3,9}[ ,]+(?=[A-Za-z]{3,9}[ ])")
 
-    /** ISO 主体，形如 2020-09-09T13:44:34。小数秒与时区后缀在 parse 里先截掉 */
+    /** 无时区的 ISO 时间按 UTC 解释。 */
     private val ISO_FMT: DateTimeFormatter = DateTimeFormatter.ISO_LOCAL_DATE_TIME
 
     /** 推特原始格式，形如 Wed Sep 09 13:44:34 +0000 2020 */
@@ -39,8 +39,9 @@ object DateUtil {
         if (timestamp.isBlank()) return null
         return try {
             if (ISO_HEAD.containsMatchIn(timestamp)) {
-                val head = timestamp.substringBefore('.').substringBefore('Z').take(19)
-                LocalDateTime.parse(head, ISO_FMT).toInstant(ZoneOffset.UTC).toEpochMilli()
+                val value = timestamp.trim().replace(' ', 'T')
+                val offset = runCatching { OffsetDateTime.parse(value).toInstant() }.getOrNull()
+                (offset ?: LocalDateTime.parse(value, ISO_FMT).toInstant(ZoneOffset.UTC)).toEpochMilli()
             } else {
                 val body = timestamp.trim().replaceFirst(LEGACY_WEEKDAY_HEAD, "")
                 OffsetDateTime.parse(body, LEGACY_FMT).toInstant().toEpochMilli()
@@ -67,6 +68,15 @@ object DateUtil {
 
     fun utcMonthOf(ms: Long): String =
         Instant.ofEpochMilli(ms).atZone(ZoneOffset.UTC).format(MONTH_FMT)
+
+    fun utcMonthsForLocalDate(date: String, zone: ZoneId = ZoneId.systemDefault()): Set<String> {
+        val day = java.time.LocalDate.parse(if (date.length == 7) "$date-01" else date)
+        val end = if (date.length == 7) day.plusMonths(1) else day.plusDays(1)
+        val startMonth = day.atStartOfDay(zone).withZoneSameInstant(ZoneOffset.UTC).toLocalDate().withDayOfMonth(1)
+        val endMonth = end.atStartOfDay(zone).minusNanos(1).withZoneSameInstant(ZoneOffset.UTC).toLocalDate().withDayOfMonth(1)
+        return generateSequence(startMonth) { it.plusMonths(1) }.takeWhile { !it.isAfter(endMonth) }
+            .map { it.toString().take(7) }.toSet()
+    }
 
     private const val DATE_POOL_MAX = 20_000
     private val datePool = ConcurrentHashMap<String, String>()

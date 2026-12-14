@@ -10,22 +10,25 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 
 /** 数据仓库：统一入口，带简单内存缓存 */
-open class Repository(private val api: GitHubApi = GitHubApi.shared) {
+open class Repository(
+    private val api: GitHubApi = GitHubApi.shared,
+    private val root: () -> java.io.File? = { AppDirs.root }
+) {
 
     companion object {
         val shared: Repository by lazy { Repository() }
     }
 
 
-    private val offline = OfflineIndexStore(api)
+    private val offline = OfflineIndexStore(api, root)
     private val diskJson = kotlinx.serialization.json.Json {
         ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true; explicitNulls = false
     }
     private fun metaFile(name: String) =
-        AppDirs.root?.let { java.io.File(it, "index_cache/_meta").apply { mkdirs() } }
-            ?.let { java.io.File(it, name) }
+        root()?.let { java.io.File(it, "index_cache/_meta/$name") }
 
     @Volatile
     private var reposCache: List<ArchiveRepo>? = null
@@ -37,34 +40,79 @@ open class Repository(private val api: GitHubApi = GitHubApi.shared) {
         @Synchronized fun get(key: String): V? = map[key]
         @Synchronized fun put(key: String, value: V) { map[key] = value }
         @Synchronized fun clear() = map.clear()
+        @Synchronized fun remove(key: String) { map.remove(key) }
     }
 
     private val tweetsCache = Lru<List<Tweet>>(4)
     private val profileCache = Lru<Profile>(64)
+    private var cacheEpoch = 0L
+    private var clearing = false
+    private val clearLock = kotlinx.coroutines.sync.Mutex()
+    private var reposRequest = 0L
+    private val profileRequests = HashMap<String, Long>()
+    private var requestSequence = 0L
 
-    fun clearMemoryCaches() {
-        reposCache = null
-        tweetsCache.clear()
-        profileCache.clear()
+    private fun writeMeta(name: String, content: String) {
+        val file = metaFile(name) ?: return
+        val tmp = java.io.File(file.parentFile, "${file.name}.tmp")
+        try {
+            tmp.parentFile?.mkdirs()
+            tmp.writeText(content)
+            java.nio.file.Files.move(
+                tmp.toPath(), file.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
+        } catch (e: java.io.IOException) {
+            tmp.delete()
+            android.util.Log.w("Repository", "Metadata cache write failed", e)
+        }
     }
 
-    suspend fun clearAllCaches() {
-        clearMemoryCaches()
-        offline.clearAll()
+    fun clearMemoryCaches() {
+        synchronized(inFlight) {
+            cacheEpoch++
+            profileRequests.clear()
+            reposCache = null
+            inFlight.values.forEach { it.cancel() }
+            inFlight.clear()
+            tweetsCache.clear()
+            profileCache.clear()
+        }
+    }
+
+    suspend fun clearAllCaches(): Unit = clearLock.withLock {
+        synchronized(inFlight) {
+            clearing = true
+            clearMemoryCaches()
+        }
+        RecentTimelineCache.beginClear()
+        try {
+            withContext(Dispatchers.IO) { offline.clearAll() }
+        } finally {
+            RecentTimelineCache.endClear()
+            synchronized(inFlight) { clearing = false }
+        }
     }
 
     suspend fun getRepos(forceRefresh: Boolean = false): List<ArchiveRepo> =
         withContext(Dispatchers.IO) {
-            if (!forceRefresh) reposCache?.let { return@withContext it }
+            val (epoch, request) = synchronized(inFlight) {
+                if (!forceRefresh) reposCache?.let { return@withContext it }
+                if (clearing) throw java.io.IOException("Cache is being cleared")
+                cacheEpoch to ++reposRequest
+            }
             val list = try {
                 api.fetchRepos()
                     .filter { it.repoName.isNotBlank() }
                     .distinctBy { it.repoName to it.account }
                     .also { fresh ->
-                    metaFile("repos.json")?.let { f ->
-                        try { f.writeText(diskJson.encodeToString(
-                            kotlinx.serialization.builtins.ListSerializer(ArchiveRepo.serializer()), fresh)) }
-                        catch (e: Exception) { }
+                    val encoded = diskJson.encodeToString(
+                        kotlinx.serialization.builtins.ListSerializer(ArchiveRepo.serializer()), fresh)
+                    synchronized(inFlight) {
+                        if (epoch == cacheEpoch && request == reposRequest && !clearing) {
+                            writeMeta("repos.json", encoded)
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -74,7 +122,9 @@ open class Repository(private val api: GitHubApi = GitHubApi.shared) {
                     catch (e2: Exception) { null }
                 } ?: throw e
             }
-            reposCache = list
+            synchronized(inFlight) {
+                if (epoch == cacheEpoch && request == reposRequest && !clearing) reposCache = list
+            }
             list
         }
 
@@ -85,19 +135,45 @@ open class Repository(private val api: GitHubApi = GitHubApi.shared) {
         forceRefresh: Boolean = false
     ): List<Tweet> = withContext(Dispatchers.IO) {
         val key = "$repo/$account"
-        if (!forceRefresh) tweetsCache.get(key)?.let { return@withContext it }
-        if (forceRefresh) inFlight.remove(key)
-        val deferred = inFlight.computeIfAbsent(key) {
-            scope.async(start = CoroutineStart.LAZY) {
-                (offline.load(repo, account, forceRefresh) ?: api.fetchTweets(repo, account))
+        val (epoch, deferred) = synchronized(inFlight) {
+            if (clearing) throw java.io.IOException("Cache is being cleared")
+            if (!forceRefresh && inFlight[key] == null) tweetsCache.get(key)?.let { return@withContext it }
+            if (forceRefresh) {
+                tweetsCache.remove(key)
+                inFlight.remove(key)?.cancel()
+            }
+            val task = inFlight[key] ?: scope.async(start = CoroutineStart.LAZY) {
+                val list = (offline.load(repo, account, forceRefresh) ?: api.fetchTweets(repo, account))
                     .distinctBy { it.tweetId }
+                val job = currentCoroutineContext()[kotlinx.coroutines.Job]
+                synchronized(inFlight) {
+                    if (job != null && inFlight[key] === job && job.isActive) tweetsCache.put(key, list)
+                }
+                list
+            }.also { task ->
+                inFlight[key] = task
+                task.invokeOnCompletion { inFlight.remove(key, task) }
+            }
+            cacheEpoch to task
+        }
+        awaitIndex(key, epoch, deferred)
+    }
+
+    private suspend fun awaitIndex(key: String, epoch: Long, initial: Deferred<List<Tweet>>): List<Tweet> {
+        var task = initial
+        while (true) {
+            try {
+                return task.await()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                currentCoroutineContext().ensureActive()
+                task = synchronized(inFlight) {
+                    if (epoch != cacheEpoch || clearing) throw java.io.IOException("Index request invalidated", e)
+                    tweetsCache.get(key)?.let { return it }
+                    inFlight[key]?.takeIf { it !== task }
+                        ?: throw java.io.IOException("Index request invalidated", e)
+                }
             }
         }
-        deferred.invokeOnCompletion { inFlight.remove(key, deferred) }
-        deferred.start()
-        val list = deferred.await()
-        tweetsCache.put(key, list)
-        list
     }
 
     /** 进行中的账号加载。SupervisorJob：一个账号失败不牵连其它 */
@@ -107,17 +183,29 @@ open class Repository(private val api: GitHubApi = GitHubApi.shared) {
     open suspend fun getProfile(repo: String, account: String, forceRefresh: Boolean = false): Profile =
         withContext(Dispatchers.IO) {
             val key = "$repo/$account"
-            if (!forceRefresh) profileCache.get(key)?.let { return@withContext it }
+            val (epoch, request) = synchronized(inFlight) {
+                if (!forceRefresh) profileCache.get(key)?.let { return@withContext it }
+                if (clearing) throw java.io.IOException("Cache is being cleared")
+                val id = ++requestSequence
+                profileRequests[key] = id
+                cacheEpoch to id
+            }
             var cacheable = true
             val p = try {
                 api.fetchProfile(repo, account).also { fresh ->
-                    metaFile("profile_${repo}_$account.json")?.let { f ->
-                        try { f.writeText(diskJson.encodeToString(Profile.serializer(), fresh)) }
-                        catch (e: Exception) { }
+                    val encoded = diskJson.encodeToString(Profile.serializer(), fresh)
+                    synchronized(inFlight) {
+                        if (epoch == cacheEpoch && profileRequests[key] == request && !clearing) {
+                            writeMeta("profile_${repo}_$account.json", encoded)
+                        }
                     }
                 }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
+                if (forceRefresh) {
+                    synchronized(inFlight) { if (profileRequests[key] == request) profileRequests.remove(key) }
+                    throw e
+                }
                 metaFile("profile_${repo}_$account.json")?.takeIf { it.isFile }?.let { f ->
                     try { diskJson.decodeFromString<Profile>(f.readText()) }
                     catch (e2: Exception) { null }
@@ -125,14 +213,22 @@ open class Repository(private val api: GitHubApi = GitHubApi.shared) {
                     cacheable = false
                 }
             }
-            if (cacheable) profileCache.put(key, p)
+            synchronized(inFlight) {
+                if (epoch == cacheEpoch && profileRequests[key] == request && !clearing) {
+                    if (cacheable) profileCache.put(key, p)
+                    profileRequests.remove(key)
+                }
+            }
             p
         }
+
+    suspend fun getFreshProfile(repo: String, account: String): Profile =
+        withContext(Dispatchers.IO) { api.fetchProfile(repo, account) }
 
     suspend fun bannerExists(repo: String, account: String, bannerPath: String): Boolean =
         withContext(Dispatchers.IO) { api.bannerExists(repo, account, bannerPath) }
     suspend fun getRecentTimelineAccounts(): List<IndexAccount> =
-        withContext(Dispatchers.IO) { api.fetchRecentTimeline().first }
+        withContext(Dispatchers.IO) { api.fetchFreshTimelineAccounts() }
     suspend fun snapshotFileExists(repo: String, account: String, relPath: String): Boolean =
         withContext(Dispatchers.IO) { api.snapshotFileExists(repo, account, relPath) }
     suspend fun repoExists(pat: String, name: String): Boolean? =

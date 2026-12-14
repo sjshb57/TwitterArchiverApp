@@ -78,7 +78,7 @@
     <string name="admin_action_failed">操作失敗：%1$s</string>
     <string name="admin_requests_failed">載入申請失敗：%1$s</string>
     <string name="admin_account_empty">賬號名為空，無法建檔</string>
-    <string name="admin_approved">已批准並建檔：%1$s</string>
+    <string name="admin_approved">已批准並觸發建檔：%1$s</string>
     <string name="admin_create_failed">建檔失敗：%1$s</string>
     <string name="admin_approve_exists">「%1$s」已經存檔過了，無需重複建檔</string>
     <string name="admin_request_rejected">已拒絕申請</string>
@@ -86,6 +86,13 @@
     <string name="admin_repo_created">倉庫已建立，等待工作流就緒…</string>
     <string name="admin_create_repo_failed">建立倉庫失敗：%1$s</string>
     <string name="admin_workflow_not_ready">「%1$s」倉庫已建好，但模板工作流還沒就緒。記錄已儲存，下次進入本頁會自動重試。</string>
+    <string name="admin_setup_retry">重試建檔任務</string>
+    <string name="admin_setup_uncertain">「%1$s」的觸發結果尚未確認，請檢查工作流後手動重試</string>
+    <string name="admin_setup_waiting">「%1$s」仍待確認建檔狀態，請稍後重試</string>
+    <string name="admin_close_pending">「%1$s」已觸發建檔，但關閉申請失敗：%2$s</string>
+    <string name="admin_integrity_retry">重新檢測失敗項</string>
+    <string name="admin_integrity_failed">%1$d 個賬號未完成檢測，請重新檢查</string>
+    <string name="thread_load_failed">載入失敗，點擊重試</string>
     <string name="admin_setup_triggered">已觸發建檔：%1$s</string>
     <string name="admin_setup_failed">「%1$s」倉庫已建好，但觸發建檔失敗：%2$s</string>
     <string name="admin_retry_setup_failed">「%1$s」自動重試建檔失敗：%2$s</string>
@@ -487,4 +494,14 @@
     <string name="dur_running">已執行 %1$s</string>
     <string name="dur_elapsed">耗時 %1$s</string>
     <string name="health_rotation">共 %1$d 個存檔 · 每天 %2$d 個 · 轉一圈約 %3$d 天 · 超過 %4$d 天算異常</string>
+    <string name="date_tree_stale">待更新</string>
+    <string name="date_tree_orphan">不再同步的本機歷史分片</string>
+    <string name="admin_file_conflict_message">遠端檔案已更新，請備份草稿後重新開啟編輯頁面：%1$s</string>
+    <string name="admin_setup_repo_uncertain">「%1$s」同名倉庫已存在，但無法確認是否由此次任務建立。請核對後手動重試。</string>
+    <string name="admin_setup_retry_confirm">請先核對「%1$s」的倉庫及 setup 工作流狀態。重試可能接管已存在的同名倉庫或再次觸發建檔。</string>
+    <string name="admin_setup_confirm_dispatch">確認已觸發建檔</string>
+    <string name="admin_setup_confirm_dispatch_message">請確認「%1$s」的 setup 工作流已由此次任務觸發。確認後將完成本機任務，並關閉關聯申請（如有）。</string>
+    <string name="admin_setup_cancel">取消待建檔任務</string>
+    <string name="admin_setup_cancel_confirm">僅移除「%1$s」的本機待處理記錄，不刪除遠端倉庫、不停止遠端工作流，也不關閉關聯申請。</string>
+    <string name="admin_setup_cancelled">已取消「%1$s」的本機待建檔任務</string>
 </resources>

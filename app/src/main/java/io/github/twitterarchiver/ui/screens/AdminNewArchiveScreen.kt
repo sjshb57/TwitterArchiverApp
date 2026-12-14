@@ -79,7 +79,10 @@ fun AdminNewArchiveScreen(
     LifecyclePolling(8000.milliseconds, enabled = hasRunning) {
         vm.refreshNewlyCreatedStatus()
     }
-    LaunchedEffect(state.pendingSetup.keys) { vm.resumePendingSetups() }
+    LaunchedEffect(state.pendingSetup.keys, state.hasPat) { vm.resumePendingSetups() }
+    LifecyclePolling(30000.milliseconds, enabled = state.hasPat && state.pendingSetup.isNotEmpty()) {
+        vm.resumePendingSetups()
+    }
 
     var refreshing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -188,6 +191,16 @@ fun AdminNewArchiveScreen(
                 Spacer(Modifier.height(28.dp))
             }
 
+            if (state.pendingSetup.isNotEmpty()) {
+                items(state.pendingSetup.values.toList(), key = { "pending:" + it.repo }) { pending ->
+                    Text(stringResource(R.string.admin_setup_waiting, pending.repo), fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (pending.lastError.isNotBlank()) Text(pending.lastError, fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.error)
+                    PendingSetupActions(pending, state.busy, vm)
+                }
+            }
+
             // 新建记录：批准/手动新建的仓库，带状态灯，点击进入
             if (state.newlyCreated.isNotEmpty()) {
                 item {
@@ -237,6 +250,10 @@ fun AdminNewArchiveScreen(
                     modifier = Modifier.padding(bottom = 10.dp))
             }
 
+            if (state.integrityFailures.isNotEmpty()) item {
+                Text(stringResource(R.string.admin_integrity_failed, state.integrityFailures.size),
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+            }
             item {
                 Text(stringResource(R.string.admin_detail_miss_banner, state.missingBanner.size), fontSize = 12.sp,
                     fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error,
@@ -306,6 +323,54 @@ fun AdminNewArchiveScreen(
             }
         }
     }
+    }
+}
+
+@Composable
+private fun PendingSetupActions(
+    pending: io.github.twitterarchiver.viewmodel.PendingSetup,
+    busy: Boolean,
+    vm: AdminViewModel
+) {
+    var action by remember(pending.repo) { mutableStateOf<Int?>(null) }
+    Column {
+        androidx.compose.material3.TextButton(onClick = { action = 0 }, enabled = !busy) {
+            Text(stringResource(R.string.admin_setup_retry))
+        }
+        if (pending.repoCreated && !pending.setupDispatched && pending.dispatchAttemptAt > 0L) {
+            androidx.compose.material3.TextButton(onClick = { action = 1 }, enabled = !busy) {
+                Text(stringResource(R.string.admin_setup_confirm_dispatch))
+            }
+        }
+        androidx.compose.material3.TextButton(onClick = { action = 2 }, enabled = !busy) {
+            Text(stringResource(R.string.admin_setup_cancel))
+        }
+    }
+    action?.let { selected ->
+        val title = when (selected) {
+            0 -> R.string.admin_setup_retry
+            1 -> R.string.admin_setup_confirm_dispatch
+            else -> R.string.admin_setup_cancel
+        }
+        val message = when (selected) {
+            0 -> R.string.admin_setup_retry_confirm
+            1 -> R.string.admin_setup_confirm_dispatch_message
+            else -> R.string.admin_setup_cancel_confirm
+        }
+        io.github.twitterarchiver.ui.components.ConfirmDialog(
+            title = stringResource(title),
+            message = stringResource(message, pending.repo),
+            confirmText = stringResource(title),
+            danger = selected == 2,
+            onConfirm = {
+                when (selected) {
+                    0 -> vm.retryPendingSetup(pending.repo)
+                    1 -> vm.confirmPendingDispatch(pending.repo)
+                    else -> vm.cancelPendingSetup(pending.repo)
+                }
+            },
+            onDismiss = { action = null }
+        )
     }
 }
 

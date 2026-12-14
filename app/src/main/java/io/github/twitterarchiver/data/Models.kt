@@ -87,7 +87,8 @@ data class GitHubIssue(
     val state: String = "open",
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("html_url") val htmlUrl: String = "",
-    val user: GitHubUser? = null
+    val user: GitHubUser? = null,
+    @SerialName("pull_request") val pullRequest: kotlinx.serialization.json.JsonObject? = null
 )
 
 @Serializable
@@ -157,8 +158,9 @@ data class MonthSpan(
 /** 本地已缓存月份的状态（存 index_cache/{repo}/{account}/_state.json） */
 @Serializable
 data class LocalIndexState(
-    val months: Map<String, String> = emptyMap(),   // 月份 -> 清单哈希
+    val months: Map<String, String> = emptyMap(),   // 月份 -> 实际内容哈希
     val total: Int = 0,
+    val version: Int = 0,
 )
 
 /** 仓库元数据，目前只用 default_branch（workflow_dispatch 的 ref） */

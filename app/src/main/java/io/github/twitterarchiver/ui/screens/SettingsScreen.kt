@@ -112,7 +112,14 @@ private fun CacheRow() {
                 confirm = false
                 val appCtx = ctx.applicationContext
                 io.github.twitterarchiver.util.AppScope.launch {
-                    io.github.twitterarchiver.data.Repository.shared.clearAllCaches()
+                    try {
+                        io.github.twitterarchiver.data.Repository.shared.clearAllCaches()
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            android.widget.Toast.makeText(appCtx, e.message.orEmpty(), android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    }
                     try {
                         appCtx.imageLoader.diskCache?.clear()
                     } catch (e: Exception) {

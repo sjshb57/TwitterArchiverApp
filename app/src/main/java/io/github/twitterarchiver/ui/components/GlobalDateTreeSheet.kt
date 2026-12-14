@@ -47,6 +47,8 @@ fun GlobalDateTreeSheet(
     shards: List<GlobalShard>,
     /** 已下载到本地的月份 */
     downloaded: Set<String>,
+    stale: Set<String>,
+    orphanMonths: Set<String>,
     /** 正在下载的月份 → 进度 0..1 */
     progress: Map<String, Float>,
     /** 已加载进内存的每日条数：yyyy-MM-dd → 数量 */
@@ -86,12 +88,29 @@ fun GlobalDateTreeSheet(
                 item(key = year) {
                     YearNode(
                         year = year, months = months.sortedByDescending { it.month },
-                        downloaded = downloaded, progress = progress, dayCounts = dayCounts,
+                        downloaded = downloaded, stale = stale, progress = progress, dayCounts = dayCounts,
                         activeDate = activeDate, onPickDate = onPickDate,
                         onDownloadYear = onDownloadYear, onDownloadMonth = onDownloadMonth,
                         onDeleteYear = onDeleteYear, onDeleteMonth = onDeleteMonth
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
+                }
+            }
+            if (orphanMonths.isNotEmpty()) {
+                item {
+                    Text(stringResource(R.string.date_tree_orphan), fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                }
+                orphanMonths.sortedDescending().forEach { month ->
+                    item(key = "orphan:$month") {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(month, modifier = Modifier.weight(1f), fontSize = 13.sp)
+                            androidx.compose.material3.TextButton(onClick = { onDeleteMonth(month) }) {
+                                Text(stringResource(R.string.delete))
+                            }
+                        }
+                    }
                 }
             }
             item { Spacer(Modifier.height(30.dp)) }
@@ -105,6 +124,7 @@ private fun YearNode(
     year: String,
     months: List<GlobalShard>,
     downloaded: Set<String>,
+    stale: Set<String>,
     progress: Map<String, Float>,
     dayCounts: Map<String, Int>,
     activeDate: String?,
@@ -135,6 +155,7 @@ private fun YearNode(
             }
             DownloadAction(
                 done = allDone,
+                stale = months.any { it.month in stale },
                 // 年的进度 = 已完成月份 + 进行中月份的比例，除以总月数
                 progress = if (running.isEmpty()) null
                            else (months.count { it.month in downloaded } + running.sum()) / months.size,
@@ -145,7 +166,7 @@ private fun YearNode(
         AnimatedVisibility(visible = open) {
             Column {
                 months.forEach { shard ->
-                    MonthNode(shard, downloaded, progress, dayCounts, activeDate,
+                    MonthNode(shard, downloaded, stale, progress, dayCounts, activeDate,
                         onPickDate, onDownloadMonth, onDeleteMonth)
                 }
             }
@@ -158,6 +179,7 @@ private fun YearNode(
 private fun MonthNode(
     shard: GlobalShard,
     downloaded: Set<String>,
+    stale: Set<String>,
     progress: Map<String, Float>,
     dayCounts: Map<String, Int>,
     activeDate: String?,
@@ -171,7 +193,7 @@ private fun MonthNode(
 
     Column {
         Row(Modifier.fillMaxWidth().clickable {
-                if (isDone) open = !open else onDownloadMonth(shard.month)
+                if (isDone || shard.month in stale) open = !open else onDownloadMonth(shard.month)
             }.padding(start = 28.dp, end = 10.dp, top = 9.dp, bottom = 9.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Text(if (open) "▼" else "▶", fontSize = 9.sp,
@@ -185,6 +207,7 @@ private fun MonthNode(
             }
             DownloadAction(
                 done = isDone,
+                stale = shard.month in stale,
                 progress = progress[shard.month],
                 onDownload = { onDownloadMonth(shard.month) },
                 onDelete = { onDeleteMonth(shard.month) }
@@ -231,6 +254,7 @@ private fun MonthNode(
 @Composable
 private fun DownloadAction(
     done: Boolean,
+    stale: Boolean,
     progress: Float?,
     onDownload: () -> Unit,
     onDelete: () -> Unit
@@ -250,6 +274,10 @@ private fun DownloadAction(
             modifier = Modifier.combinedClickable(
                 onClick = { }, onLongClick = onDelete
             ).padding(horizontal = 8.dp, vertical = 4.dp))
+        stale -> Text(stringResource(R.string.date_tree_stale), fontSize = 11.sp, fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.combinedClickable(onClick = onDownload, onLongClick = onDelete)
+                .padding(horizontal = 8.dp, vertical = 4.dp))
         else -> Text(stringResource(R.string.date_tree_02), fontSize = 11.sp, fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.primary,
             modifier = Modifier.clickable { onDownload() }

@@ -56,8 +56,17 @@ fun AdminScreen(
     LaunchedEffect(Unit) {
         vm.checkPat()
         vm.loadMissingCache()   // 读缓存显示角标（秒开，不检测）
-        vm.loadRequests()       // 查待处理申请（红点）
     }
+    LaunchedEffect(state.hasPat) {
+        if (state.hasPat) {
+            vm.loadRequests()
+            vm.loadNewlyCreated()
+            vm.resumePendingSetups()
+        }
+    }
+    io.github.twitterarchiver.ui.components.LifecyclePolling(
+        30000.milliseconds, enabled = state.hasPat && state.pendingSetup.isNotEmpty()
+    ) { vm.resumePendingSetups() }
 
     val missingCount = state.missingBanner.size
     val requestCount = state.requests.size

@@ -76,6 +76,8 @@ fun AdminRequestsScreen(vm: AdminViewModel, onBack: () -> Unit) {
                 items(state.requests, key = { it.number }) { req ->
                     RequestCard(
                         req,
+                        pending = state.pendingSetup.values.firstOrNull { it.issueNumber == req.number },
+                        busy = state.busy,
                         onApprove = { acct ->
                             confirm = Triple(AppStrings[R.string.admin_req_05], AppStrings.get(R.string.admin_req_confirm, acct)
                             ) { vm.approveRequest(req.number, acct) }
@@ -92,11 +94,10 @@ fun AdminRequestsScreen(vm: AdminViewModel, onBack: () -> Unit) {
 }
 
 @Composable
-private fun RequestCard(req: GitHubIssue, onApprove: (String) -> Unit, onReject: () -> Unit) {
+private fun RequestCard(req: GitHubIssue, pending: io.github.twitterarchiver.viewmodel.PendingSetup?,
+                        busy: Boolean, onApprove: (String) -> Unit, onReject: () -> Unit) {
     // 从标题提取账号：标题格式「存档申请：<账号>」，再统一规范化（去 @ / URL / 空白）
-    val account = io.github.twitterarchiver.util.AccountUtil.normalize(
-        req.title.substringAfter(stringResource(R.string.admin_req_03), req.title)
-    )
+    val account = io.github.twitterarchiver.util.AccountUtil.requestHandle(req.title)
     Column(
         Modifier.fillMaxWidth().padding(vertical = 8.dp)
             .background(MaterialTheme.colorScheme.onBackground.copy(alpha = 0.04f), RoundedCornerShape(12.dp))
@@ -114,10 +115,13 @@ private fun RequestCard(req: GitHubIssue, onApprove: (String) -> Unit, onReject:
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
             Text(stringResource(R.string.admin_req_06), fontSize = 13.sp, color = MaterialTheme.colorScheme.error,
-                modifier = Modifier.clickable { onReject() }.padding(horizontal = 14.dp, vertical = 6.dp))
+                modifier = Modifier.clickable(enabled = pending == null && !busy) { onReject() }
+                    .padding(horizontal = 14.dp, vertical = 6.dp))
             Text(stringResource(R.string.admin_req_04), fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.clickable { onApprove(account) }.padding(horizontal = 14.dp, vertical = 6.dp))
+                color = if (account != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.clickable(enabled = account != null && !busy) {
+                    account?.let(onApprove)
+                }.padding(horizontal = 14.dp, vertical = 6.dp))
         }
     }
 }
