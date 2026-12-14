@@ -63,11 +63,7 @@ fun GlobalScreen(
         val idx = state.visible.indexOfFirst { it.tweetId == id }
         if (idx >= 0) {
             listState.scrollToItem(idx)
-            vm.clearJumpTarget()
-        } else if (state.canLoadMore) {
-            vm.loadMore()
-        } else {
-            vm.clearJumpTarget()
+            vm.clearJumpTarget(id)
         }
     }
     var showFilter by remember { mutableStateOf(false) }
@@ -116,6 +112,10 @@ fun GlobalScreen(
                     onClick = { },
                     onDoubleClick = { refreshScope.launch { listState.animateScrollToItem(0) } }
                 ))
+            state.error?.takeIf { state.visible.isNotEmpty() }?.let { err ->
+                Text("$err · " + stringResource(R.string.retry), color = MaterialTheme.colorScheme.error,
+                    fontSize = 12.sp, modifier = Modifier.clickable { vm.load(force = true) })
+            }
             state.indexError?.let { err ->
                 Text(err, fontSize = 9.sp, color = MaterialTheme.colorScheme.error,
                     modifier = Modifier
@@ -131,7 +131,7 @@ fun GlobalScreen(
                 // 默认显示全站总量（来自 meta.json，与本地下载了多少无关），
                 // 有搜索/筛选时才切成当前结果数
                 val shown = if (browsing && state.globalTotal > 0) state.globalTotal else state.totalCount
-                if (shown > 0) {
+                if (!state.filtering && shown > 0) {
                     Text(stringResource(R.string.global_01, shown), fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(" · ", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -175,8 +175,14 @@ fun GlobalScreen(
                         modifier = Modifier.padding(top = 12.dp))
                 }
             }
-            state.error != null -> Box(Modifier.fillMaxSize(), Alignment.Center) {
-                Text(state.error!!, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            state.filtering -> Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
+            state.error != null && state.visible.isEmpty() -> Box(Modifier.fillMaxSize(), Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    androidx.compose.material3.TextButton(onClick = { vm.load(force = true) }) {
+                        Text(stringResource(R.string.retry))
+                    }
+                }
             }
             else -> LazyColumn(Modifier.fillMaxSize(), state = listState) {
                 if (state.query.isNotBlank()) {

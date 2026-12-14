@@ -7,6 +7,7 @@ import io.github.twitterarchiver.data.AppStrings
 import io.github.twitterarchiver.data.Repository
 import io.github.twitterarchiver.util.MediaUtil
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,8 +37,11 @@ class ImagesViewModel(private val repo: Repository = Repository.shared) : ViewMo
     private val _state = MutableStateFlow(ImagesState())
     val state: StateFlow<ImagesState> = _state.asStateFlow()
 
+    private var loadJob: Job? = null
+
     fun load(repoName: String, account: String) {
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             _state.value = ImagesState(loading = true)
             try {
                 val tweets = repo.getTweets(repoName, account)

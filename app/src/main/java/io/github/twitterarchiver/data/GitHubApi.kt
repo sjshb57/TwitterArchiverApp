@@ -150,17 +150,19 @@ open class GitHubApi {
     }
 
     /**
-     * 取一个月度分片。本地副本哈希对得上就直接读盘，不发请求。
+     * 取一个月度分片。onlyLocal 时没有匹配的副本就返回 null，由调用方尝试旧快照。
      */
     open suspend fun fetchGlobalShard(
         shard: GlobalShard,
         accounts: List<IndexAccount>,
         expectedGeneration: Long = GlobalIndexStore.generation(shard.month),
+        onlyLocal: Boolean = false,
         onProgress: ((Long) -> Unit)? = null
-    ): List<GlobalPost> = withContext(Dispatchers.IO) {
+    ): List<GlobalPost>? = withContext(Dispatchers.IO) {
         val snapshot = GlobalIndexStore.readSnapshot(shard.month)
         val cached = snapshot?.takeIf { it.first.shard.hash == shard.hash && it.second.size.toLong() == shard.bytes }?.second
             ?: GlobalIndexStore.legacyFreshBytes(shard)
+        if (onlyLocal && cached == null) return@withContext null
         val bytes = cached ?: run {
             val out = java.io.ByteArrayOutputStream(shard.bytes.coerceIn(8192L, 1048576L).toInt())
             getPages(Config.globalIndexShardUrl(shard.month)).bodyAsChannel().toInputStream().use { stream ->
@@ -315,7 +317,9 @@ open class GitHubApi {
 
     /** 拉取某账号的推文索引 */
     suspend fun fetchTweets(repo: String, account: String): List<Tweet> =
-        getPages(Config.indexJsonUrl(repo, account)).body()
+        getPages(Config.indexJsonUrl(repo, account)).body<List<Tweet>>().also {
+            if (!it.hasValidIndexData()) throw java.io.IOException("Invalid tweet index")
+        }
 
     /** 离线增量：拉取月度清单（不存在/失败返回 null，调用方退全量） */
     open suspend fun fetchIndexManifest(repo: String): IndexManifest? = try {

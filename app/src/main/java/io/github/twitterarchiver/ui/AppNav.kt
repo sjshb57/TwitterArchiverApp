@@ -271,7 +271,7 @@ fun AppNav(
         )
         is Screen.Images -> {
             val imagesVm: ImagesViewModel = viewModel()
-            androidx.compose.runtime.LaunchedEffect(s.account) { imagesVm.load(s.repo, s.account) }
+            androidx.compose.runtime.LaunchedEffect(s.repo, s.account) { imagesVm.load(s.repo, s.account) }
             ImagesScreen(vm = imagesVm, title = s.name, onBack = { navBack() })
         }
         is Screen.Theme -> {

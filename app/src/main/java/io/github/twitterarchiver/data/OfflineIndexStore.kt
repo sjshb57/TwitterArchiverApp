@@ -10,6 +10,9 @@ import kotlinx.serialization.json.decodeFromStream
 import java.io.File
 import java.security.MessageDigest
 
+// Tweet 的字段都有默认值，能解析的非空数组也可能完全没有可识别的推文。
+internal fun List<Tweet>.hasValidIndexData(): Boolean = isEmpty() || any { it.tweetId.isNotBlank() }
+
 /**
  * 离线索引存储：把每个账号的 index.json 按月切成本地小文件，
  * 依据 home/manifest/{repo}.json（月度哈希 + 字节区间）做增量更新——
@@ -191,6 +194,7 @@ class OfflineIndexStore(
                     tweets.addAll(json.decodeFromStream<List<Tweet>>(input))
                 }
             }
+            if (!tweets.hasValidIndexData()) return null
             if (state.version == 0) tweets.takeIf { state.total == 0 || it.size == state.total }
             else tweets.takeIf { it.size == state.total }
         } catch (e: Exception) { null }
@@ -212,7 +216,7 @@ class OfflineIndexStore(
 
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     private fun parseWhole(bytes: ByteArray): List<Tweet>? = try {
-        bytes.inputStream().use { json.decodeFromStream<List<Tweet>>(it) }
+        bytes.inputStream().use { json.decodeFromStream<List<Tweet>>(it) }.takeIf { it.hasValidIndexData() }
     } catch (e: Exception) { null }
 
     /** 把完整 index.json 字节按月切分落盘并写状态；月份交错等异常返回 null */

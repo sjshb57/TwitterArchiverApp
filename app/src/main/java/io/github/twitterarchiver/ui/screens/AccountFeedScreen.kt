@@ -107,7 +107,6 @@ fun AccountFeedScreen(
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     var showDateTree by remember { mutableStateOf(false) }
     var jumpTweetId by remember(repo, account) { mutableStateOf<String?>(null) }
-    var query by remember(repo, account) { mutableStateOf("") }
 
     LaunchedEffect(repo, account) { readerVm.load(repo, account) }
 
@@ -225,9 +224,9 @@ fun AccountFeedScreen(
                             Spacer(Modifier.width(10.dp))
                         }
                         SearchInner(
-                            value = query,
-                            onValueChange = { query = it; readerVm.search(it) },
-                            onClear = { query = ""; readerVm.search("") },
+                            value = state.searchQuery,
+                            onValueChange = readerVm::search,
+                            onClear = { readerVm.search("") },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -272,11 +271,19 @@ fun AccountFeedScreen(
                 }
             }
             when {
-                state.loading -> item {
+                state.loading || state.filtering -> item {
                     Box(Modifier
                         .fillMaxWidth()
                         .padding(40.dp), Alignment.Center) {
                         CircularProgressIndicator()
+                    }
+                }
+                state.error != null -> item {
+                    Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.error)
+                        androidx.compose.material3.TextButton(onClick = { readerVm.load(repo, account) }) {
+                            Text(stringResource(R.string.retry))
+                        }
                     }
                 }
                 feed.isEmpty() -> item {
@@ -305,7 +312,6 @@ fun AccountFeedScreen(
                             text = t.text.ifBlank { t.bodyText },
                             keyword = state.searchQuery.trim(),
                             onClick = {
-                                query = ""
                                 readerVm.selectDay(localDayOf(t))
                                 jumpTweetId = t.tweetId
                             }
@@ -362,7 +368,12 @@ fun AccountFeedScreen(
             activeDay = state.activeDay,
             onPick = { day ->
                 showDateTree = false
-                dateToIndex[day]?.let { idx -> scope.launch { listState.scrollToItem(idx) } }
+                if (state.searchQuery.isNotBlank() || state.activeDay != null) {
+                    readerVm.selectDay(day)
+                    scope.launch { listState.scrollToItem(0) }
+                } else {
+                    dateToIndex[day]?.let { idx -> scope.launch { listState.scrollToItem(idx) } }
+                }
             },
             onClear = {
                 showDateTree = false

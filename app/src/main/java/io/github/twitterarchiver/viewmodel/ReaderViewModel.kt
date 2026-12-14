@@ -121,14 +121,14 @@ class ReaderViewModel(private val repo: Repository = Repository.shared) : ViewMo
     private fun localDayOf(t: Tweet): String = DateUtil.localDateOf(t.epochMs, t.timestamp)
 
     fun selectDay(day: String?) {
-        _state.update { it.copy(activeDay = day, searchQuery = "") }
+        _state.update { it.copy(activeDay = day, searchQuery = "", filtering = true) }
         updateVisible()
     }
 
     private var searchJob: Job? = null
 
     fun search(q: String) {
-        _state.update { it.copy(searchQuery = q) }
+        _state.update { it.copy(searchQuery = q, filtering = true) }
         updateVisible(debounce = q.isNotBlank())
     }
 
@@ -143,7 +143,6 @@ class ReaderViewModel(private val repo: Repository = Repository.shared) : ViewMo
 
     private fun updateVisible(debounce: Boolean = false) {
         searchJob?.cancel()
-        _state.update { it.copy(filtering = true) }
         val snapshot = _state.value
         searchJob = viewModelScope.launch {
             if (debounce) delay(SEARCH_DEBOUNCE_MS.milliseconds)

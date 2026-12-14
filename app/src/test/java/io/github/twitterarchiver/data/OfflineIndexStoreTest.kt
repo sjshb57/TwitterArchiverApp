@@ -61,6 +61,22 @@ class OfflineIndexStoreTest {
     }
 
     @Test
+    fun invalidRecordsCannotReplaceCacheButAnEmptyIndexCan() {
+        val api = FakeApi()
+        val store = OfflineIndexStore(api) { folder.root }
+        runBlocking { assertEquals(2, store.load("repo", "acct")?.size) }
+        api.body = "[{}]"
+        assertThrows(IOException::class.java) {
+            runBlocking { store.load("repo", "acct", force = true) }
+        }
+        api.offline = true
+        runBlocking { assertEquals(listOf("2", "1"), store.load("repo", "acct")?.map { it.tweetId }) }
+        api.offline = false
+        api.body = "[]"
+        runBlocking { assertEquals(emptyList<Tweet>(), store.load("repo", "acct", force = true)) }
+    }
+
+    @Test
     fun failedIncrementalUpdateDoesNotReplaceExistingMonths() = runBlocking {
         val api = FakeApi()
         val store = OfflineIndexStore(api) { folder.root }

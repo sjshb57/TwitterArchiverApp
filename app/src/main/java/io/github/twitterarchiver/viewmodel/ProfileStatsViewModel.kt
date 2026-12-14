@@ -32,9 +32,8 @@ class ProfileStatsViewModel(private val repo: Repository = Repository.shared) : 
 
     fun load(repoName: String, account: String) {
         val key = "$repoName/$account"
-        cache[key]?.let { _stats.value = it; return }
-
         job?.cancel()
+        cache[key]?.let { _stats.value = it; return }
         _stats.value = ProfileStats(loading = true, key = key)
         job = viewModelScope.launch {
             val result = try {
@@ -52,7 +51,8 @@ class ProfileStatsViewModel(private val repo: Repository = Repository.shared) : 
                 }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
-                ProfileStats(loading = false, tweets = 0, images = 0, key = key)
+                _stats.value = ProfileStats(loading = false, key = key)
+                return@launch
             }
             cache[key] = result
             _stats.value = result
