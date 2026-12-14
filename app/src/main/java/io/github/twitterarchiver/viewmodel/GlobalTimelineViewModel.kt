@@ -323,20 +323,20 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
 
     /** 用「近期时间线 + 已加载的月份」重建总表 */
     private suspend fun rebuildFromLoaded() {
-        val merged = withContext(Dispatchers.Default) {
-            mergeTimelinePosts(recentPosts, monthPosts, loadedMonths)
+        val recent = recentPosts
+        val fresh = loadedMonths
+        val (merged, counts) = withContext(Dispatchers.Default) {
+            val posts = mergeTimelinePosts(recent, monthPosts, fresh)
+            val m = HashMap<String, Int>()
+            for (p in posts) {
+                val d = p.displayDate
+                if (d.isNotBlank()) m[d] = (m[d] ?: 0) + 1
+            }
+            posts to m
         }
         searchJob?.cancel()
         allPosts = merged
         lastNarrow = null
-        val counts = withContext(Dispatchers.Default) {
-            val m = HashMap<String, Int>()
-            for (p in merged) {
-                val d = p.displayDate
-                if (d.isNotBlank()) m[d] = (m[d] ?: 0) + 1
-            }
-            m
-        }
         _state.update { it.copy(dayCounts = counts) }
         if (_state.value.query.isBlank() && currentFilters.isEmpty() && activeDate == null) {
             filtered = merged
@@ -439,8 +439,11 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
         searchJob = viewModelScope.launch {
             if (debounce) delay(SEARCH_DEBOUNCE_MS.milliseconds)
             val prev = lastNarrow
-            val result = withContext(Dispatchers.Default) { computeFiltered(q, prev) }
-            lastNarrow = Narrow(q, result, activeDate, currentFilters)
+            val posts = allPosts
+            val date = activeDate
+            val accounts = currentFilters
+            val result = withContext(Dispatchers.Default) { computeFiltered(posts, q, date, accounts, prev) }
+            lastNarrow = Narrow(q, result, date, accounts)
             filtered = result
             page = 0
             val missing = if (result.isEmpty() && q.isNotBlank()) {
@@ -459,38 +462,35 @@ class GlobalTimelineViewModel(private val api: GitHubApi = GitHubApi.shared) : V
         }
     }
 
-    private fun computeFiltered(raw: String, prev: Narrow?): List<GlobalPost> {
-
-        var base = allPosts
-        activeDate?.let { d -> base = base.filter { it.displayDate.startsWith(d) } }
-        if (currentFilters.isNotEmpty()) {
-            base = base.filter { (it.account.r to it.account.a) in currentFilters }
+    private suspend fun computeFiltered(
+        posts: List<GlobalPost>, raw: String, date: String?,
+        accounts: Set<Pair<String, String>>, prev: Narrow?
+    ): List<GlobalPost> {
+        val trimmed = raw.trim()
+        val code = SearchUtil.extractTCode(trimmed)
+        val fullId = SearchUtil.isFullTweetId(trimmed)
+        val previous = prev?.takeIf {
+            date == it.date && accounts == it.accounts && SearchUtil.canNarrowQuery(it.query, raw)
         }
-        if (raw.isBlank()) return base
-
-        SearchUtil.extractTCode(raw.trim())?.let { code ->
-            return base.filter { it.tweetId.endsWith(code) }
+        val source = if (previous != null && code == null && !fullId) previous.result
+        else if (date == null && accounts.isEmpty()) posts
+        else posts.filter {
+            (date == null || it.displayDate.startsWith(date)) &&
+                (accounts.isEmpty() || (it.account.r to it.account.a) in accounts)
         }
-
-        if (SearchUtil.isFullTweetId(raw.trim())) {
-            return base.filter { it.tweetId == raw.trim() }
-        }
-
-        val canNarrow = prev != null &&
-            prev.query.isNotBlank() &&
-            raw.startsWith(prev.query) &&
-            prev.result.isNotEmpty() &&
-            activeDate == prev.date &&
-            currentFilters == prev.accounts
-        val source = if (canNarrow) prev.result else base
+        if (raw.isBlank()) return source
+        if (code != null) return source.filter { it.tweetId.endsWith(code) }
+        if (fullId) return source.filter { it.tweetId == trimmed }
 
         val hasAscii = SearchUtil.hasAsciiLetter(raw)
         val lower = raw.lowercase(java.util.Locale.ROOT)
-        return source.filter {
-            SearchUtil.matches(it.text, raw, lower, hasAscii) ||
-                SearchUtil.matches(it.account.n, raw, lower, hasAscii) ||
-                SearchUtil.matches(it.account.u, raw, lower, hasAscii) ||
-                it.tweetId.contains(raw)
+        val context = currentCoroutineContext()
+        return source.filterIndexed { index, post ->
+            if (index % 1024 == 0) context.ensureActive()
+            SearchUtil.matches(post.text, raw, lower, hasAscii) ||
+                SearchUtil.matches(post.account.n, raw, lower, hasAscii) ||
+                SearchUtil.matches(post.account.u, raw, lower, hasAscii) ||
+                post.tweetId.contains(raw)
         }
     }
 

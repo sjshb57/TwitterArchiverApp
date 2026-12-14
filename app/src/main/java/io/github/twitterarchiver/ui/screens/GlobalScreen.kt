@@ -55,6 +55,7 @@ fun GlobalScreen(
     val state by vm.state.collectAsStateWithLifecycle()
     val threadRevision by vm.threadRevision.collectAsStateWithLifecycle()
     val bookmarks by bookmarkVm.bookmarks.collectAsStateWithLifecycle()
+    val bookmarkedIds = remember(bookmarks) { bookmarks.map { it.tweetId }.toHashSet() }
     val queryInput = state.query
 
     LaunchedEffect(state.jumpTarget, state.visible) {
@@ -244,9 +245,9 @@ fun GlobalScreen(
                         onImageClick = onImageClick,
                         threadRevision = threadRevision,
                         loadThread = { vm.loadThread(it) },
-                        isBookmarked = bookmarks.any { it.tweetId == post.tweetId },
+                        isBookmarked = post.tweetId in bookmarkedIds,
                         onBookmark = {
-                            if (bookmarks.any { it.tweetId == post.tweetId }) {
+                            if (post.tweetId in bookmarkedIds) {
                                 bookmarkVm.remove(post.tweetId)
                             } else {
                                 bookmarkVm.add(io.github.twitterarchiver.data.Bookmark(

@@ -105,8 +105,28 @@ open class GitHubApi {
         }
 
     suspend fun fetchFreshTimelineAccounts(): List<IndexAccount> = withContext(Dispatchers.IO) {
-        getPages(Config.timelineRecentUrl()).body<ByteArray>().inputStream().let {
-            parseIndexStream(it).first
+        val input = getPages(Config.timelineRecentUrl()).bodyAsChannel().toInputStream()
+        android.util.JsonReader(input.reader(Charsets.UTF_8)).use { reader ->
+            var accounts: List<IndexAccount>? = null
+            var hasPosts = false
+            reader.beginObject()
+            while (reader.hasNext()) {
+                when (reader.nextName()) {
+                    "accts" -> {
+                        check(accounts == null) { "Duplicate account table" }
+                        accounts = readAccounts(reader)
+                    }
+                    "posts" -> {
+                        check(!hasPosts && reader.peek() == android.util.JsonToken.BEGIN_ARRAY)
+                        hasPosts = true
+                        reader.skipValue()
+                    }
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+            check(hasPosts && reader.peek() == android.util.JsonToken.END_DOCUMENT)
+            requireNotNull(accounts) { "Missing account table" }
         }
     }
 

@@ -90,10 +90,11 @@ class OfflineIndexStore(
         if (manifest.months.keys.any { !MONTH_NAME.matches(it) }) return null
 
         val state = readState(dir)
+        val matchesManifest = state.months.keys == manifest.months.keys && state.total == manifest.total
+        readMatchingLocal(dir, state, manifest)?.let { return it }
         val changed = manifest.months.filter { (month, span) ->
             needsUpdate(dir, state, month, span)
         }
-        val matchesManifest = state.months.keys == manifest.months.keys && state.total == manifest.total
         if (changed.isEmpty() && matchesManifest) {
             return readLocal(dir)
         }
@@ -120,6 +121,12 @@ class OfflineIndexStore(
         } finally {
             staging.deleteRecursively()
         }
+    }
+
+    private fun readMatchingLocal(dir: File, state: LocalIndexState, manifest: IndexManifest): List<Tweet>? {
+        if (state.version != 1 || state.total != manifest.total ||
+            state.months != manifest.months.mapValues { it.value.hash }) return null
+        return readLocal(dir)
     }
 
     private fun needsUpdate(dir: File, state: LocalIndexState, month: String, span: MonthSpan): Boolean {

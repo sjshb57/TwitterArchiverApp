@@ -98,9 +98,9 @@ internal suspend fun scanArchiveIntegrity(
             val result = gate.withPermit { checkArchiveIntegrity(repo, arc, latestAvatar) }
             lock.withLock {
                 results.add(result)
-                if (results.size % 8 == 0 || results.size == archives.size) onProgress(report())
+                if (results.size % 8 == 0 && results.size < archives.size) onProgress(report())
             }
         }
     }.awaitAll()
-    report()
+    report().also { if (it.checked > 0) onProgress(it) }
 }
