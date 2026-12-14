@@ -471,8 +471,24 @@ open class GitHubApi {
         else -> throw java.io.IOException("HTTP ${status.value}")
     }
 
-    private suspend fun operationFailure(resp: io.ktor.client.statement.HttpResponse): GitHubOperationException =
-        GitHubOperationException(resp.status.value, describeError(resp), resp.headers["X-RateLimit-Remaining"], resp.headers["Retry-After"])
+    private suspend fun operationFailure(
+        resp: io.ktor.client.statement.HttpResponse,
+        workflow: String? = null,
+        inputs: Map<String, String> = emptyMap()
+    ): GitHubOperationException {
+        val body = runCatching { resp.bodyAsText() }.getOrDefault("")
+        currentCoroutineContext().ensureActive()
+        return GitHubOperationException(
+            status = resp.status.value,
+            body = body,
+            remaining = resp.headers["X-RateLimit-Remaining"],
+            retryAfter = resp.headers["Retry-After"],
+            resetEpoch = resp.headers["X-RateLimit-Reset"]
+        ) { kind ->
+            if (workflow == null) GitHubError.describe(kind)
+            else explainDispatchError(kind, body, workflow, inputs)
+        }
+    }
 
     /** 组织下是否已有该仓库。true=已存在，false=可用，null=查不到（网络/权限问题） */
     suspend fun repoExists(pat: String, name: String): Boolean? = try {
@@ -762,9 +778,7 @@ open class GitHubApi {
             if (resp.status == HttpStatusCode.NoContent || resp.status.isSuccess()) {
                 Result.success(Unit)
             } else {
-                Result.failure(GitHubOperationException(resp.status.value,
-                    explainDispatchError(resp.status, resp.bodyAsText(), workflow, inputs),
-                    resp.headers["X-RateLimit-Remaining"], resp.headers["Retry-After"]))
+                Result.failure(operationFailure(resp, workflow, inputs))
             }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
@@ -777,28 +791,28 @@ open class GitHubApi {
      * 这里把实际遇到过的几种翻译成能直接照做的说明。
      */
     private fun explainDispatchError(
-        status: HttpStatusCode,
+        kind: GitHubError.Kind,
         body: String,
         workflow: String,
         inputs: Map<String, String>
-    ): String = when (status.value) {
-        422 if body.contains("Unexpected inputs", ignoreCase = true) -> {
+    ): String = when (kind) {
+        is GitHubError.Kind.Rejected if body.contains("Unexpected inputs", ignoreCase = true) -> {
             val names = inputs.keys.joinToString("、")
             AppStrings.get(R.string.wf_err_outdated, workflow, names)
         }
-        422 if body.contains("Required input", ignoreCase = true) ->
+        is GitHubError.Kind.Rejected if body.contains("Required input", ignoreCase = true) ->
             AppStrings.get(R.string.wf_err_missing_input, workflow)
-        422 ->
+        is GitHubError.Kind.Rejected ->
             AppStrings.get(R.string.wf_err_rejected, workflow) +
-                GitHubError.reasonOf(body)
+                kind.reason
                     .let { if (it.isBlank()) "" else AppStrings.get(R.string.err_reason_suffix, it) }
-        404 ->
+        GitHubError.Kind.NotFound ->
             AppStrings.get(R.string.wf_err_not_found, workflow)
-        403 ->
+        GitHubError.Kind.Forbidden ->
             AppStrings.get(R.string.wf_err_forbidden, workflow)
-        401 ->
+        GitHubError.Kind.TokenInvalid ->
             AppStrings[R.string.wf_err_unauthorized]
-        else -> GitHubError.describe(status.value, body, null, null)
+        else -> GitHubError.describe(kind)
     }
 
     /**

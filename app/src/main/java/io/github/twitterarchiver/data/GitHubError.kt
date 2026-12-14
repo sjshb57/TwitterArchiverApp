@@ -51,7 +51,8 @@ object GitHubError {
 
         status == 429 ||
             (status == 403 && (retryAfter != null ||
-                body.contains("secondary rate limit", ignoreCase = true))) ->
+                body.contains("secondary rate limit", ignoreCase = true) ||
+                body.contains("abuse detection", ignoreCase = true))) ->
             Kind.RateLimited(retryAfter?.toLongOrNull())
 
         status == 403 && remaining == "0" -> Kind.QuotaExhausted(
@@ -78,7 +79,9 @@ object GitHubError {
         remaining: String?,
         resetEpoch: String?,
         retryAfter: String? = null
-    ): String = when (val k = classify(status, body, remaining, resetEpoch, retryAfter)) {
+    ): String = describe(classify(status, body, remaining, resetEpoch, retryAfter))
+
+    fun describe(k: Kind): String = when (k) {
         Kind.TokenInvalid -> AppStrings[R.string.err_token_invalid]
         is Kind.RateLimited ->
             if (k.retryAfterSec != null)
