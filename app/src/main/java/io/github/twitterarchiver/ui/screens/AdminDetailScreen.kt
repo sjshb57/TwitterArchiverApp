@@ -65,7 +65,7 @@ fun AdminDetailScreen(
     onEditYml: (String, String) -> Unit,   // (repo, path)
     onDeleteTweets: () -> Unit,
     onNewArchive: () -> Unit,
-    onOpenArchive: (String) -> Unit         // 打开某存档仓库
+    onOpenArchive: (String, String) -> Unit
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
 
@@ -110,7 +110,6 @@ fun AdminDetailScreen(
                 listState = listState,
                 onCheck = { vm.runIntegrityCheck() },
                 onRetryFailures = { vm.runIntegrityCheck(failedOnly = true) },
-                onFix = { repoName -> onOpenArchive(repoName) },
                 checking = state.checking, checkProgress = state.checkProgress, checkTotal = state.checkTotal,
                 checkDone = state.checkDone, missingBanner = state.missingBanner, missingPinned = state.missingPinned,
                 missingAvatar = state.missingAvatar, integrityFailures = state.integrityFailures,
@@ -256,7 +255,7 @@ private fun AllArchivesView(
     loading: Boolean,
     pinned: List<String>,
     status: Map<String, String>,
-    onOpen: (String) -> Unit,
+    onOpen: (String, String) -> Unit,
     onNew: () -> Unit,
     onDeleteTweets: () -> Unit,
     listState: androidx.compose.foundation.lazy.LazyListState,
@@ -269,7 +268,6 @@ private fun AllArchivesView(
     missingPinned: List<io.github.twitterarchiver.viewmodel.MissingItem> = emptyList(),
     missingAvatar: List<io.github.twitterarchiver.viewmodel.MissingItem> = emptyList(),
     integrityFailures: List<io.github.twitterarchiver.viewmodel.MissingItem> = emptyList(),
-    onFix: (String) -> Unit = {},
     onFixAvatar: (io.github.twitterarchiver.viewmodel.MissingItem) -> Unit = {},
     onClearCheck: () -> Unit = {},
     onRetryFailures: () -> Unit = {}
@@ -355,7 +353,7 @@ private fun AllArchivesView(
                         Text("· ${m.displayName} ›", fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.fillMaxWidth()
-                                .clickable { onFix(m.repo) }.padding(vertical = 4.dp))
+                                .clickable { onOpen(m.repo, m.account) }.padding(vertical = 4.dp))
                     }
                     item {
                         Spacer(Modifier.height(12.dp))
@@ -371,7 +369,7 @@ private fun AllArchivesView(
                         Text("· ${m.displayName} ›", fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.fillMaxWidth()
-                                .clickable { onFix(m.repo) }.padding(vertical = 4.dp))
+                                .clickable { onOpen(m.repo, m.account) }.padding(vertical = 4.dp))
                     }
                 }
             }
@@ -425,10 +423,10 @@ private fun AllArchivesView(
         if (loading && shown.isEmpty()) {
             item { Box(Modifier.fillMaxWidth().padding(20.dp), Alignment.Center) { CircularProgressIndicator(Modifier.size(24.dp)) } }
         } else {
-            items(shown, key = { it.repoName }) { r ->
+            items(shown, key = { "${it.repoName}/${it.account}" }) { r ->
                 val st = status[r.repoName]
                 Row(
-                    Modifier.fillMaxWidth().clickable { onOpen(r.repoName) }.padding(vertical = 12.dp),
+                    Modifier.fillMaxWidth().clickable { onOpen(r.repoName, r.account) }.padding(vertical = 12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {

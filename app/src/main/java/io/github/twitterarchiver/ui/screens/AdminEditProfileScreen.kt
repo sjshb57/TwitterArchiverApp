@@ -128,19 +128,20 @@ fun AdminEditProfileScreen(
                                 // 用改后的字段重建 JSON，保留原有其他字段
                                 val base = rawJson
                                 if (base != null) {
+                                    val pinnedId = TweetIdUtil.normalize(pinned)
                                     val merged = buildJsonObject {
                                         base.forEach { (k, v) -> put(k, v) }
                                         put("name", name)
                                         put("bio", bio)
                                         put("location", location)
                                         put("link", link)
-                                        put("pinned", TweetIdUtil.normalize(pinned))
+                                        put("pinned", pinnedId)
                                     }
                                     saving = true
                                     scope.launch {
                                         try {
                                             val content = prettyJson.encodeToString(JsonObject.serializer(), merged)
-                                            vm.writeProfile(repo, account, content, sha)
+                                            vm.writeProfile(repo, account, content, sha, hasPinned = pinnedId.isNotBlank())
                                                 .onSuccess { onBack() }
                                                 .onFailure {
                                                     val message = if (it is io.github.twitterarchiver.data.GitHubOperationException && it.status == 409)

@@ -75,6 +75,7 @@
     <string name="admin_pause_requested">已請求暫停</string>
     <string name="admin_retry_requested">已請求重試</string>
     <string name="admin_workflow_triggered">已觸發 %1$s</string>
+    <string name="admin_action_busy">其他操作正在進行，請稍後重試</string>
     <string name="admin_action_failed">操作失敗：%1$s</string>
     <string name="admin_requests_failed">載入申請失敗：%1$s</string>
     <string name="admin_account_empty">賬號名為空，無法建檔</string>

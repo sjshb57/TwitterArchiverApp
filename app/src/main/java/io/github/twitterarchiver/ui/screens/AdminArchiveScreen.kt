@@ -62,6 +62,7 @@ import io.github.twitterarchiver.data.AppStrings
 fun AdminArchiveScreen(
     vm: AdminViewModel,
     repo: String,
+    requestedAccount: String?,
     onBack: () -> Unit,
     onEditProfile: (String, String) -> Unit = { _, _ -> },
     onOpenReader: (String, String) -> Unit = { _, _ -> },
@@ -72,10 +73,15 @@ fun AdminArchiveScreen(
     val loading = state.loadingRepo == repo
     var pending by remember { mutableStateOf<Triple<String, String, () -> Unit>?>(null) }
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    // 该仓库的账号（可能有多个，这里用主账号=仓库名对应的）
-    val account = remember(repo, state.allArchives) {
-        state.allArchives.firstOrNull { it.repoName == repo }?.account ?: repo
+    // 从仓库健康页进入时没有指定账号，共用仓库须先选定操作对象。
+    var selected by androidx.compose.runtime.saveable.rememberSaveable(repo, requestedAccount) {
+        mutableStateOf(requestedAccount)
     }
+    val accounts = remember(repo, state.allArchives) {
+        state.allArchives.filter { it.repoName == repo }.map { it.account }.distinct()
+    }
+    val account = selected ?: accounts.singleOrNull()
+        ?: repo.takeIf { accounts.isEmpty() && state.allArchives.isNotEmpty() }
     // banner 图片选择器
     val bannerPicker = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.GetContent()
@@ -83,7 +89,7 @@ fun AdminArchiveScreen(
         uri?.let {
             try {
                 val bytes = ctx.contentResolver.openInputStream(it)?.use { s -> s.readBytes() }
-                if (bytes != null) {
+                if (bytes != null && account != null) {
                     val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
                     vm.uploadBanner(repo, account, b64, "")
                 }
@@ -91,7 +97,10 @@ fun AdminArchiveScreen(
         }
     }
 
-    LaunchedEffect(repo) { vm.loadRuns(repo, silent = true) }
+    LaunchedEffect(repo) {
+        vm.loadRuns(repo, silent = true)
+        if (requestedAccount == null && state.allArchives.isEmpty() && !state.archivesLoading) vm.loadAllArchives()
+    }
     // 自动刷新：仅当有运行中的任务时才轮询（避免无谓刷新打断浏览）
     LifecyclePolling(8000.milliseconds, keys = arrayOf(repo)) {
         val hasRunning = (state.runsByRepo[repo] ?: emptyList())
@@ -106,7 +115,7 @@ fun AdminArchiveScreen(
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         TopAppBar(
-            title = { Text(repo, fontSize = 17.sp) },
+            title = { Text(if (account == null || account == repo) repo else "$repo / @$account", fontSize = 17.sp) },
             navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back)) } },
             actions = {
                 Text(stringResource(R.string.refresh), fontSize = 13.sp, color = MaterialTheme.colorScheme.primary,
@@ -123,8 +132,15 @@ fun AdminArchiveScreen(
                 Text(stringResource(R.string.admin_archive_16), fontSize = 13.sp, fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onBackground, modifier = Modifier.padding(vertical = 6.dp))
                 // 一、查看
-                Act(stringResource(R.string.admin_archive_21), navigates = true) { onOpenReader(repo, account) }
-                Act(stringResource(R.string.admin_archive_20), navigates = true) { onOpenFeed(repo, account) }
+                if (account == null) {
+                    if (accounts.isEmpty() && !state.archivesLoading) {
+                        Act(stringResource(R.string.retry)) { vm.loadAllArchives() }
+                    }
+                    accounts.forEach { name -> Act("@$name") { selected = name } }
+                } else {
+                    Act(stringResource(R.string.admin_archive_21), navigates = true) { onOpenReader(repo, account) }
+                    Act(stringResource(R.string.admin_archive_20), navigates = true) { onOpenFeed(repo, account) }
+                }
                 Act(stringResource(R.string.admin_archive_08), navigates = true) {
                     ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
                         "https://github.com/TwitterArchiver/$repo".toUri()))
@@ -138,8 +154,10 @@ fun AdminArchiveScreen(
                 // 三、资料维护
                 Act(AppStrings[R.string.admin_archive_30]) { pending = Triple(AppStrings[R.string.admin_archive_31], AppStrings.get(R.string.admin_archive_c4, repo)) { vm.triggerWorkflow(repo, "update.yml", mapOf("only_index" to "true")) }
                 }
-                Act(stringResource(R.string.admin_archive_25), navigates = true) { onEditProfile(repo, account) }
-                Act(stringResource(R.string.admin_archive_01), navigates = true) { bannerPicker.launch("image/*") }
+                if (account != null) {
+                    Act(stringResource(R.string.admin_archive_25), navigates = true) { onEditProfile(repo, account) }
+                    Act(stringResource(R.string.admin_archive_01), navigates = true) { bannerPicker.launch("image/*") }
+                }
                 Act(stringResource(R.string.admin_archive_06), danger = true) {
                     pending = Triple(AppStrings[R.string.admin_archive_07],
                         AppStrings.get(R.string.admin_squash_confirm, repo) +
@@ -148,7 +166,7 @@ fun AdminArchiveScreen(
                             mapOf("target_repo" to repo, "confirm" to repo))
                     }
                 }
-                Act(stringResource(R.string.admin_archive_04)) {
+                if (account != null) Act(stringResource(R.string.admin_archive_04)) {
                     pending = Triple(AppStrings[R.string.admin_archive_03],
                         AppStrings[R.string.admin_fix_avatar_confirm] +
                         AppStrings[R.string.admin_archive_22]) {

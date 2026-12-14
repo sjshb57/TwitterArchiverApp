@@ -268,7 +268,7 @@ open class Repository(
                     return@withContext Result.failure(Exception(AppStrings[R.string.avatar_no_filename]))
 
                 val srcName = (
-                    try { getRepos().firstOrNull { it.repoName == repo }?.avatar } catch (e: Exception) { null }
+                    try { getRepos().firstOrNull { it.repoName == repo && it.account == account }?.avatar } catch (e: Exception) { null }
                 ).orEmpty().substringAfterLast('/').trim().ifBlank { "avatar.jpg" }
 
                 if (srcName == targetName)

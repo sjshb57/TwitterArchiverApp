@@ -45,7 +45,7 @@ sealed class Screen {
     @kotlinx.serialization.Serializable data object AdminDeleteTweets : Screen()
     @kotlinx.serialization.Serializable data object AdminNewArchive : Screen()
     @kotlinx.serialization.Serializable data object PrivateRepos : Screen()
-    @kotlinx.serialization.Serializable data class AdminArchive(val repo: String) : Screen()
+    @kotlinx.serialization.Serializable data class AdminArchive(val repo: String, val account: String? = null) : Screen()
     @kotlinx.serialization.Serializable data class AdminEditProfile(val repo: String, val account: String) : Screen()
     @kotlinx.serialization.Serializable data object AdminRequests : Screen()
 }
@@ -377,7 +377,7 @@ fun AppNav(
             onEditYml = { repo, path -> navTo(Screen.AdminEditYml(repo, path)) },
             onDeleteTweets = { navTo(Screen.AdminDeleteTweets) },
             onNewArchive = { navTo(Screen.AdminNewArchive) },
-            onOpenArchive = { navTo(Screen.AdminArchive(it)) }
+            onOpenArchive = { repo, account -> navTo(Screen.AdminArchive(repo, account)) }
         )
         is Screen.PrivateRepos -> RepoHealthScreen(
             vm = adminVm,
@@ -395,17 +395,18 @@ fun AppNav(
         )
         is Screen.AdminDeleteTweets -> AdminDeleteTweetsScreen(
             vm = adminVm,
-            onBack = { navBack() }
+            onBack = { if (screen == Screen.AdminDeleteTweets) navBack() }
         )
         is Screen.AdminNewArchive -> AdminNewArchiveScreen(
             vm = adminVm,
             listState = newArchiveListState,
             onBack = { navBack() },
-            onOpenArchive = { repoName -> navTo(Screen.AdminArchive(repoName)) }
+            onOpenArchive = { repo, account -> navTo(Screen.AdminArchive(repo, account)) }
         )
         is Screen.AdminArchive -> AdminArchiveScreen(
             vm = adminVm,
-            repo = (screen as Screen.AdminArchive).repo,
+            repo = s.repo,
+            requestedAccount = s.account,
             onBack = { navBack() },
             onEditProfile = { r, a -> navTo(Screen.AdminEditProfile(r, a)) },
             onOpenReader = { r, a -> navTo(Screen.Reader(r, a, r)) },
